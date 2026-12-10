@@ -5,7 +5,26 @@
   --font-smoothing: antialiased;
   --font-code-ligatures: normal;
   --layout-sidebar-width: 256px;
+  /* The strip at the top of the sidebar that the traffic lights sit in. They're placed by
+     trafficLightPosition in tauri.conf.json, centered on the tab bar, and the strip ends
+     where the first device row's margin brings it level with the bottom of the tab bar. */
+  --layout-titlebar-height: 30px;
   --layout-content-width: 800px;
+  --grain: 0.5;
+  --gradient-lift: 50%;
+  --gradient-tint: 6%;
+  --gradient-shade: 0%;
+  /* What the gradient lifts toward from surface.base, and the grain's opacity at 100%. Dark
+     themes have a raised surface above base to lift toward, but light ones keep it about
+     equal to base, so they use the panel, which is lighter than base in every theme. Dark
+     specks also show far less on a light ground than light ones on a dark ground. */
+  --gradient-surface: var(--color-surface-raised);
+  --grain-max: 0.07;
+}
+
+:root[data-theme="light"] {
+  --gradient-surface: var(--color-surface-panel);
+  --grain-max: 0.14;
 }
 
 *,
@@ -22,8 +41,19 @@ body,
   height: 100%;
 }
 
+/* Behind the sidebar and the gaps around the panel. Mostly a change in lightness between the
+   theme's own surfaces, with only a hint of accent, since a stronger tint stops matching the
+   neutral panel. On body, so the grain in #root's own layer paints over it. */
 body {
-  background: var(--color-surface-base);
+  background: linear-gradient(
+    170deg,
+    color-mix(
+      in oklab,
+      var(--color-accent-solid) var(--gradient-tint),
+      color-mix(in oklab, var(--gradient-surface) var(--gradient-lift), var(--color-surface-base))
+    ),
+    color-mix(in oklab, var(--color-text-primary) var(--gradient-shade), var(--color-surface-base))
+  );
   color: var(--color-text-primary);
   font: var(--text-body);
   font-feature-settings: "cv11", "ss03";

@@ -57,7 +57,7 @@ Device -> workspace -> topic -> tabs. A workspace lives on one device. The daemo
 
 ## Design
 
-Calm and Linear-adjacent. Real macOS title bar tinted to the background, with no HTML or overlay bars. Don't assume a palette: users choose their own color theme.
+Calm and Linear-adjacent. No title bar: content reaches the top of the window, with only the native traffic lights over the sidebar, and no HTML bar in its place. Don't assume a palette: users choose their own color theme.
 
 ## Commands
 

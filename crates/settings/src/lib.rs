@@ -54,7 +54,7 @@ const REFERENCE_KEYBINDS: &str = "\
 # \"?\" rather than \"shift+/\".
 #
 # A key without cmd, ctrl or alt doesn't fire while typing in a text field, except in the
-# sections for one: composer, new_topic, sheet and picker.
+# sections for one: composer, sheet and picker.
 #
 # Sequences work like Vim's: the first key waits for the next until sequence_timeout_ms,
 # and a key that doesn't continue it drops what came before and acts on its own. They don't

@@ -17,6 +17,7 @@ import {
   changedOption,
   defaultMode,
   settingsLabel,
+  startingSettings,
   usageNote,
   cloneProgress,
   awakeUntil,
@@ -80,6 +81,21 @@ test("an effort the new model lacks becomes its default", () => {
 
 test("a model without efforts has no effort", () => {
   assert.equal(effortForModel(provider, cheap, "high"), null);
+});
+
+test("a new agent starts on the provider's default model, effort and mode", () => {
+  assert.deepEqual(startingSettings(provider), { mode: "auto", model: "smart", effort: "low" });
+  assert.deepEqual(startingSettings({ ...provider, default_model: null, models: [cheap] }), {
+    mode: "auto",
+    model: "cheap",
+    effort: null,
+  });
+  assert.deepEqual(startingSettings({ ...provider, models: [] }), {
+    mode: "auto",
+    model: null,
+    effort: null,
+  });
+  assert.equal(startingSettings({ ...provider, modes: [] }), undefined);
 });
 
 const repo = { id: "repo", path: "/repo", branch: "main" };

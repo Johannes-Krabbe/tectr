@@ -401,6 +401,9 @@ pub enum Command {
         /// Work in the repo's own folder on its current branch, with no new worktree.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         at_root: bool,
+        /// The new worktree's branch, instead of one named after the topic.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
     },
     /// Give a topic the name a person chose. From then on it stops following its first
     /// tab's title.
@@ -425,12 +428,17 @@ pub enum Command {
     ListArchivedTopics,
     /// Move every tab of a topic to another folder. Agents stop and pick up in the new folder
     /// when next prompted, told that they moved. Fails with [`ErrorCode::Busy`] while an agent
-    /// is starting, working or waiting, unless `force` says the person has confirmed.
+    /// is starting, working or waiting, unless `force` says the person has confirmed. Answered
+    /// with [`CommandOutput::Moved`].
     MoveTopic {
         topic_id: TopicId,
         to: MoveTarget,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         force: bool,
+        /// The agent asking, when it moves its own topic. It isn't one that blocks the move:
+        /// it finishes its turn, then starts again in the new folder and carries on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by_session: Option<SessionId>,
     },
     /// Start an agent in the topic's folder. It returns as soon as the session exists. Follow
     /// its events to see it become ready.
@@ -742,6 +750,19 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after_seq: Option<u64>,
     },
+    /// Replace a tab with one that goes back to just before one of your messages, then sends
+    /// it again, or with `edit` leaves it in the message box. Answered with
+    /// [`CommandOutput::Session`]. The new tab is a branch from the answer before the message,
+    /// so it needs `can_fork`, unless the message was the first. A message sent while the
+    /// agent was already answering can't be redone, because there's no point just before it.
+    /// The old tab closes, and its agent stops even when it's working.
+    RedoPrompt {
+        session_id: SessionId,
+        /// The `seq` of the message's [`SessionEventKind::UserPrompt`].
+        prompt_seq: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        edit: bool,
+    },
     /// Show a code that lets a client from another machine ask to pair, answered with
     /// [`CommandOutput::Pairing`]. Only a client on the daemon's own machine can ask, so
     /// letting a new machine in needs someone at this one. A new code replaces the last,
@@ -770,6 +791,10 @@ pub enum Command {
 pub enum CommandOutput {
     Workspace {
         workspace: Workspace,
+    },
+    /// The folder a topic moved to.
+    Moved {
+        worktree: Worktree,
     },
     Topic {
         workspace_id: WorkspaceId,
@@ -899,7 +924,18 @@ pub struct Conversation {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MoveTarget {
     /// A fresh worktree on a new branch, starting from the commit the topic is on now.
-    NewWorktree,
+    NewWorktree {
+        /// The branch to make, instead of one named after the topic.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        /// Start from origin's default branch, fetched first, instead of where the topic is.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        latest: bool,
+        /// Take the uncommitted changes along, untracked files included, leaving the old
+        /// folder clean. If they don't apply on the new start, nothing moves.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        carry: bool,
+    },
     /// The repo's own folder, on whatever it has checked out.
     Root,
     /// A worktree the topic was in before.

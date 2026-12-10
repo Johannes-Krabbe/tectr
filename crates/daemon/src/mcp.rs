@@ -727,6 +727,9 @@ pub struct Listed {
 
 /// The claude.ai connectors in what `claude mcp list` prints, one per line as
 /// `claude.ai Slack: https://mcp.slack.com/mcp - Connected`. The name is Claude Code's own.
+/// One that needs authentication is left out: claude.ai lists every connector it offers,
+/// and only the ones the person connected are theirs. One that failed to connect stays,
+/// since that can be a passing outage and dropping it would take it off every workspace.
 pub fn claude_connectors(output: &str) -> Vec<Listed> {
     output
         .lines()
@@ -734,7 +737,11 @@ pub fn claude_connectors(output: &str) -> Vec<Listed> {
             let line = line.trim();
             let rest = line.strip_prefix("claude.ai ")?;
             let (name, rest) = rest.split_once(": ")?;
-            let url = rest.rsplit_once(" - ").map_or(rest, |(url, _)| url).trim();
+            let (url, status) = rest.rsplit_once(" - ").unwrap_or((rest, ""));
+            if status.contains("Needs authentication") {
+                return None;
+            }
+            let url = url.trim();
             (url.starts_with("https://") || url.starts_with("http://")).then(|| Listed {
                 name: format!("claude.ai {name}"),
                 transport: McpTransport::ClaudeConnector {
@@ -1146,11 +1153,12 @@ mod tests {
     }
 
     #[test]
-    fn claude_connectors_are_read_from_mcp_list() {
+    fn claude_connectors_are_read_from_mcp_list_without_unauthenticated_ones() {
         let output = "Checking MCP server health...\n\n\
             github: npx -y gh-mcp - \u{2714} Connected\n\
             claude.ai Slack: https://mcp.slack.com/mcp - \u{2714} Connected\n\
             claude.ai Google Drive: https://drivemcp.googleapis.com/mcp/v1 - ! Needs authentication\n\
+            claude.ai Linear: https://mcp.linear.app/mcp - \u{2718} Failed to connect\n\
             claude.ai Broken: not a url - x Failed\n";
         assert_eq!(
             claude_connectors(output),
@@ -1162,9 +1170,9 @@ mod tests {
                     },
                 },
                 Listed {
-                    name: "claude.ai Google Drive".into(),
+                    name: "claude.ai Linear".into(),
                     transport: McpTransport::ClaudeConnector {
-                        url: "https://drivemcp.googleapis.com/mcp/v1".into()
+                        url: "https://mcp.linear.app/mcp".into()
                     },
                 },
             ]

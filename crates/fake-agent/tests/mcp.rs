@@ -191,6 +191,7 @@ impl Fixture {
                 workspace_id: workspace.id.clone(),
                 name: None,
                 at_root: false,
+                branch: None,
             })
             .await
             .unwrap()

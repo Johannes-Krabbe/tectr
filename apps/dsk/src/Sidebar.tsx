@@ -111,7 +111,7 @@ export function Sidebar({
     return row.machine && row.workspace ? workspaceMenu(row.machine, row.workspace) : [];
   };
   return (
-    <aside className="side" onKeyDown={(event) => onSidebarKey(event, onPreview)}>
+    <aside className="side" data-tauri-drag-region onKeyDown={(event) => onSidebarKey(event, onPreview)}>
       <RightClickMenu render={<nav className="tree" />} groupsAt={menuAt}>
         {devices.map((device) => {
           const online = isOnline(device);

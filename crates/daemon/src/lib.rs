@@ -53,6 +53,8 @@ const DEFAULT_EVENT_BUFFER: usize = 4096;
 
 pub struct Config {
     pub data_dir: PathBuf,
+    /// Where new worktrees go, in a folder per repo with one per branch inside.
+    pub worktrees: PathBuf,
     /// The websocket only ever listens on loopback, because whoever can connect can
     /// run agents here. Other machines come in over iroh, and only once paired.
     pub port: u16,
@@ -78,6 +80,7 @@ pub struct Config {
 impl Config {
     pub fn new(data_dir: PathBuf, port: u16) -> Self {
         Self {
+            worktrees: data_dir.join("worktrees"),
             data_dir,
             port,
             agents: default_agents(),
@@ -141,6 +144,7 @@ impl Daemon {
                 agent_cli,
                 network: config.network,
                 client_silence: config.client_silence,
+                worktrees: config.worktrees,
             },
         )?;
         let machine_id = core.machine().id;

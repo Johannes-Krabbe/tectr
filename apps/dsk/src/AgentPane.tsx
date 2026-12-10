@@ -25,6 +25,7 @@ import { act, type ActionId, isTextField, showsSteps, textBoxKey, titled } from 
 import { inPane } from "./keys";
 import {
   type AnswerEnd,
+  type GoesBack,
   branchBlocked,
   foldState,
   foldTranscript,
@@ -32,6 +33,7 @@ import {
   NO_FOLDS,
   nextMode,
   planOf,
+  redoBlocked,
   sessionState,
   subagentLabel,
   subagentState,
@@ -71,6 +73,7 @@ export function AgentPane({
   folder,
   onInterrupt,
   onBranched,
+  isNew,
 }: {
   machineId: string;
   session: Session;
@@ -91,11 +94,14 @@ export function AgentPane({
   folder: string | undefined;
   /** Only there while the session has a turn to interrupt. */
   onInterrupt: (() => void) | undefined;
-  /** A branch of this session opened as the tab with this ID. */
+  /** A branch of this session, or the tab redoing one of its answers, opened with this ID. */
   onBranched: (sessionId: string) => void;
+  /** Started here a moment ago with no prompt, so it's known to be empty before its history
+   * is read, and shows as such from the first frame. */
+  isNew: boolean;
 }) {
   const sessionRef = { machine_id: machineId, session_id: session.id };
-  const events = useSessionEvents(sessionRef);
+  const { events, loaded } = useSessionEvents(sessionRef);
   // A subagent's transcript, read in place of the agent's own until going back.
   const [viewing, setViewing] = useState<string | null>(null);
   const items = useMemo(() => foldTranscript(events, viewing), [events, viewing]);
@@ -153,6 +159,7 @@ export function AgentPane({
   imagesFor.current = field.imagesFor;
   const log = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
+  const dock = useRef<HTMLDivElement>(null);
   const following = useRef(true);
   const lastTop = useRef(0);
   const [scroller] = useState(() => newScroller(() => log.current, motionAllowed));
@@ -182,6 +189,14 @@ export function AgentPane({
 
   const state = viewed ? subagentState(viewed.status, online) : sessionState(session, online);
   const live = state === "working" || state === "waiting";
+  // Nothing said yet, so the tab is where its first message is written, and it looks like
+  // starting something does: the message box in the middle, with nothing to read above it.
+  // An agent still starting counts too: it takes a message meanwhile and holds it until it's
+  // ready, so there's nothing to wait for on screen.
+  const blank =
+    (loaded ? items.length === 0 : isNew) &&
+    (!live || session.status === "starting") &&
+    viewing === null;
   const last = items[items.length - 1];
   const liveActivity = live && last?.kind === "activity" ? last : null;
 
@@ -227,6 +242,16 @@ export function AgentPane({
       })
       .catch((reason) => setError(errorText(reason)));
   };
+  const redoReason = (back: GoesBack | null) => redoBlocked(back, provider, session.agent, online);
+  // Replaces this tab, so the message and everything after it go away with it.
+  const redo = (prompt: number, edit: boolean) => {
+    setError(null);
+    request(machineId, { command: "redo_prompt", session_id: session.id, prompt_seq: prompt, edit })
+      .then((output) => {
+        if (output.output === "session") onBranched(output.session.id);
+      })
+      .catch((reason) => setError(errorText(reason)));
+  };
   // Stay at the bottom unless the reader has scrolled up. This watches the size, because a
   // message keeps growing as it types out, long after the event that brought its text.
   useEffect(() => {
@@ -243,12 +268,25 @@ export function AgentPane({
       else scroller.jump(bottom);
     });
     observer.observe(content.current);
-    // The transcript gets shorter when what's under it grows, like the message box taking
-    // another line or a question taking its place. The text stays put and the bottom drops
-    // out of sight, so a reader at the bottom is kept there, at once rather than eased.
+    // The dock floats over the transcript's bottom, which leaves room for it below the last
+    // message. When the dock grows, like the message box taking another line or a question
+    // taking its place, a reader at the bottom is kept there, at once rather than eased.
     // Whether it was at the bottom is read from where it was before the change, because
     // following can be off while the reader is at the bottom anyway: a trackpad's bounce
-    // there scrolls up without moving.
+    // there scrolls up without moving. Set here rather than through state, so typing a line
+    // doesn't render the transcript again.
+    const docked = new ResizeObserver(() => {
+      const el = log.current;
+      if (!el || !dock.current) return;
+      const wasAtBottom = el.scrollHeight - el.scrollTop - el.clientHeight < FOLLOW_WITHIN;
+      el.style.setProperty("--dock-height", `${dock.current.offsetHeight}px`);
+      if (!following.current && !wasAtBottom) return;
+      following.current = true;
+      scroller.jump(el.scrollHeight - el.clientHeight);
+      lastTop.current = el.scrollTop;
+    });
+    if (dock.current) docked.observe(dock.current);
+    // The same for the window changing size.
     let height = log.current?.clientHeight ?? 0;
     const box = new ResizeObserver(() => {
       const el = log.current;
@@ -263,6 +301,7 @@ export function AgentPane({
     if (log.current) box.observe(log.current);
     return () => {
       observer.disconnect();
+      docked.disconnect();
       box.disconnect();
       scroller.stop();
     };
@@ -308,6 +347,13 @@ export function AgentPane({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
+
+  // The history arrives after the pane is shown, and the keyboard went to the transcript
+  // meanwhile. With nothing in it, writing is all there is to do.
+  useEffect(() => {
+    const focused = document.activeElement;
+    if (blank && (focused === log.current || focused === document.body)) input.current?.focus();
+  }, [blank]);
 
   // Going back leaves a subagent's transcript before it leaves the pane.
   useEffect(() => {
@@ -383,7 +429,7 @@ export function AgentPane({
   }
 
   return (
-    <div className="pane">
+    <div className={blank ? "pane blank" : "pane"}>
       {viewing !== null && (
         <div className="subagent-bar">
           <button
@@ -436,7 +482,7 @@ export function AgentPane({
         onPointerDown={() => scroller.stop()}
       >
         <div className="log-in" ref={content}>
-          {items.length === 0 && !live && (
+          {items.length === 0 && !live && viewing !== null && (
             <p className="empty">
               Nothing here yet
             </p>
@@ -451,6 +497,22 @@ export function AgentPane({
                     text={item.text}
                     images={item.images}
                     onOpen={openImages}
+                    actions={
+                      // A subagent's prompts come from its parent, so they're not yours to edit.
+                      viewing === null && (
+                        <div className="prompt-actions">
+                          <button
+                            type="button"
+                            disabled={redoReason(item.back) !== undefined}
+                            title={redoReason(item.back) ?? "Edit and send again"}
+                            aria-label="Edit and send again"
+                            onClick={() => redo(item.key, true)}
+                          >
+                            <Icon name="edit" />
+                          </button>
+                        </div>
+                      )
+                    }
                   />
                 );
               case "message":
@@ -528,25 +590,36 @@ export function AgentPane({
                   ) : null;
                 }
                 const reason = blocked(item);
+                const againReason = item.redo ? redoReason(item.redo.back) : "No message of yours started this answer";
                 return (
                   <Fragment key={item.key}>
                     {item.note && <div className="note">{item.note}</div>}
-                    <button
-                      type="button"
-                      className="branch"
-                      disabled={reason !== undefined}
-                      title={reason ?? "Branch from here into a new tab"}
-                      onClick={() => branch(item)}
-                    >
-                      <Icon name="branch" />
-                      Branch
-                    </button>
+                    <div className="answer-actions">
+                      <button
+                        type="button"
+                        disabled={reason !== undefined}
+                        title={reason ?? "Branch from here into a new tab"}
+                        aria-label="Branch from here into a new tab"
+                        onClick={() => branch(item)}
+                      >
+                        <Icon name="branch" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={againReason !== undefined}
+                        title={againReason ?? "Send your message again for a new answer"}
+                        aria-label="Send your message again for a new answer"
+                        onClick={() => item.redo && redo(item.redo.prompt, false)}
+                      >
+                        <Icon name="redo" />
+                      </button>
+                    </div>
                   </Fragment>
                 );
               }
             }
           })}
-          {live && (
+          {live && !blank && (
             <LiveLine
               label={liveStepLabel(session, liveActivity)}
               waiting={state === "waiting"}
@@ -557,7 +630,7 @@ export function AgentPane({
           )}
         </div>
       </div>
-      <div className="dock">
+      <div className="dock" ref={dock}>
         <WorkPanel plan={plan} />
         {/* A request or a question takes the message box's place until it's answered. */}
         {pending ? (
@@ -697,7 +770,7 @@ export function AgentPane({
                   <Icon name="send" />
                 </button>
               ) : (
-                onInterrupt && (
+                onInterrupt && !blank && (
                   <button
                     type="button"
                     className="interrupt"

@@ -129,6 +129,8 @@ export function fontStack(family: string, stack: string): string {
   return `${name}, var(${stack})`;
 }
 
+const percent = (fraction: number) => `${Math.round(fraction * 1000) / 10}%`;
+
 /** Every CSS variable the settings control. Nothing here is a value of its own. */
 export function cssVariables(
   appearance: Appearance,
@@ -138,6 +140,8 @@ export function cssVariables(
   const read = reader(appearance, preview);
   const themeId = read(scheme === "dark" ? DARK_THEME : LIGHT_THEME);
   const theme = appearance.themes.find((candidate) => candidate.id === themeId);
+  const gradient = Number(read("appearance.layout.gradient")) / 100;
+  const light = scheme === "light";
   const variables: Record<string, string> = {
     "--font-ui": fontStack(String(read("appearance.text.family") ?? ""), "--font-ui-stack"),
     "--font-code": fontStack(String(read("appearance.code.family") ?? ""), "--font-code-stack"),
@@ -151,6 +155,14 @@ export function cssVariables(
     "--corners": String(Number(read("appearance.layout.corners")) / 100),
     "--layout-sidebar-width": `${read("appearance.layout.sidebar_width")}px`,
     "--layout-content-width": `${read("appearance.layout.content_width")}px`,
+    "--grain": String(Number(read("appearance.layout.grain")) / 100),
+    // How far the top lifts from surface.base and how much accent tints it, and how far the
+    // bottom shades toward the text color. Light themes keep base and panel close together,
+    // so they lift twice as far and shade below base to leave a gradient to see. Worked out
+    // here because color-mix wants plain percentages.
+    "--gradient-lift": percent(Math.min(1, gradient * (light ? 2 : 1))),
+    "--gradient-tint": percent(gradient * 0.12),
+    "--gradient-shade": percent(light ? gradient * 0.12 : 0),
   };
   for (const [token, color] of Object.entries(theme?.colors ?? {})) {
     variables[`--color-${token.replaceAll(".", "-")}`] = color;

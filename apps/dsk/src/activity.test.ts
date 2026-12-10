@@ -5,6 +5,7 @@ import {
   type Activity,
   activitySummary,
   branchBlocked,
+  redoBlocked,
   foldState,
   foldTranscript,
   formatWorked,
@@ -120,14 +121,48 @@ test("every answer ends in a place to branch from, saying how it stopped if unus
     ),
   );
   assert.deepEqual(items.slice(2), [
-    { kind: "answer_end", key: 3, note: undefined, branchable: true },
-    { kind: "prompt", key: 4, text: "two", images: [] },
-    { kind: "answer_end", key: 5, note: "Interrupted", branchable: false },
+    {
+      kind: "answer_end",
+      key: 3,
+      note: undefined,
+      branchable: true,
+      redo: { prompt: 1, back: "start" },
+    },
+    { kind: "prompt", key: 4, text: "two", images: [], back: "branchable" },
+    {
+      kind: "answer_end",
+      key: 5,
+      note: "Interrupted",
+      branchable: false,
+      redo: { prompt: 4, back: "branchable" },
+    },
+  ]);
+});
+
+test("a message goes back to the answer before it, and an answer redoes the message that started it", () => {
+  const items = foldTranscript(
+    events(
+      prompt("one"),
+      { event: "turn_ended", stop_reason: "end_turn" },
+      prompt("two"),
+      prompt("steer"),
+      { event: "turn_ended", stop_reason: "end_turn", last_message: "msg_2" },
+      { event: "turn_ended", stop_reason: "end_turn", last_message: "msg_3" },
+    ),
+  );
+  const backs = items.flatMap((item) => (item.kind === "prompt" ? [item.back] : []));
+  // Steering an answer under way leaves no point just before it.
+  assert.deepEqual(backs, ["start", "unbranchable", null]);
+  const redos = items.flatMap((item) => (item.kind === "answer_end" ? [item.redo] : []));
+  assert.deepEqual(redos, [
+    { prompt: 1, back: "start" },
+    { prompt: 3, back: "unbranchable" },
+    null,
   ]);
 });
 
 test("branching needs the device, an agent that can copy sessions, and where the answer ends", () => {
-  const answer = { kind: "answer_end" as const, key: 3, branchable: true };
+  const answer = { kind: "answer_end" as const, key: 3, branchable: true, redo: null };
   const claude: Provider = {
     agent: "claude",
     name: "Claude Code",
@@ -146,6 +181,26 @@ test("branching needs the device, an agent that can copy sessions, and where the
     branchBlocked({ ...answer, branchable: false }, claude, "claude", true) ?? "",
     /can't be branched/,
   );
+});
+
+test("redoing needs the device, a point before the message, and a way back to it", () => {
+  const claude: Provider = {
+    agent: "claude",
+    name: "Claude Code",
+    version: null,
+    modes: ["auto"],
+    models: [],
+    default_model: null,
+    can_fork: true,
+  };
+  const codex: Provider = { ...claude, agent: "codex", name: "Codex", can_fork: undefined };
+  assert.equal(redoBlocked("branchable", claude, "claude", true), undefined);
+  assert.equal(redoBlocked("branchable", claude, "claude", false), "The device is offline");
+  assert.match(redoBlocked("branchable", codex, "codex", true) ?? "", /Codex can't go back/);
+  // The first message goes back to the start, which needs no copy of the session.
+  assert.equal(redoBlocked("start", codex, "codex", true), undefined);
+  assert.match(redoBlocked("unbranchable", claude, "claude", true) ?? "", /can't go back there/);
+  assert.match(redoBlocked(null, claude, "claude", true) ?? "", /while the agent was answering/);
 });
 
 test("time worked runs from going quiet to speaking again, without time waiting on you", () => {

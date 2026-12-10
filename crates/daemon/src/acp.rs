@@ -258,7 +258,7 @@ async fn drive(
         ]);
     }
     if spawn.launcher.is_claude() {
-        isolation.meta = Some(with_claude_messages(isolation.meta.take()));
+        isolation.meta = Some(for_claude(isolation.meta.take()));
     }
     let agent = launch(core, &spawn.launcher, &isolation).await?;
 
@@ -502,9 +502,13 @@ fn updates_id(updates: &Updates) -> tp::SessionId {
     updates.session_id().clone()
 }
 
+/// Claude Code's own worktree tools. Moving there would leave the topic, its diffs and its
+/// terminals in the old folder without tectr knowing, so agents move with `tectr move-topic`.
+const CLAUDE_WORKTREE_TOOLS: [&str; 2] = ["EnterWorktree", "ExitWorktree"];
+
 /// Asks Claude's adapter to pass on Claude Code's own messages about background tasks and
-/// whether it's working, which ACP has no updates for.
-fn with_claude_messages(meta: Option<Meta>) -> Meta {
+/// whether it's working, which ACP has no updates for, and takes away its worktree tools.
+fn for_claude(meta: Option<Meta>) -> Meta {
     let mut meta = meta.unwrap_or_default();
     let filters: Vec<Value> = crate::tasks::CLAUDE_MESSAGES
         .iter()
@@ -515,6 +519,17 @@ fn with_claude_messages(meta: Option<Meta>) -> Meta {
         .or_insert_with(|| json!({}));
     if let Some(claude) = claude.as_object_mut() {
         claude.insert("emitRawSDKMessages".to_owned(), Value::Array(filters));
+        let options = claude
+            .entry("options".to_owned())
+            .or_insert_with(|| json!({}));
+        if let Some(options) = options.as_object_mut() {
+            let disallowed = options
+                .entry("disallowedTools".to_owned())
+                .or_insert_with(|| json!([]));
+            if let Some(disallowed) = disallowed.as_array_mut() {
+                disallowed.extend(CLAUDE_WORKTREE_TOOLS.map(Value::from));
+            }
+        }
     }
     meta
 }
@@ -1046,6 +1061,22 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn claude_keeps_its_mcp_options_but_loses_its_worktree_tools() {
+        let isolation = json!({ "claudeCode": { "options": { "strictMcpConfig": true } } });
+        let Value::Object(isolation) = isolation else {
+            unreachable!()
+        };
+        let meta = for_claude(Some(isolation));
+        let options = &meta["claudeCode"]["options"];
+        assert_eq!(options["strictMcpConfig"], json!(true));
+        assert_eq!(
+            options["disallowedTools"],
+            json!(["EnterWorktree", "ExitWorktree"])
+        );
+        assert!(meta["claudeCode"]["emitRawSDKMessages"].is_array());
+    }
 
     fn write(path: &Path, mode: u32) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

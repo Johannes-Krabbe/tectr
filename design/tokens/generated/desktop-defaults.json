@@ -56,8 +56,10 @@
     "terminal.bright-cyan": "#a0d8de",
     "terminal.bright-white": "#edecf1",
     "scrim": "#0504088c",
+    "shadow.panel": "#00000059",
     "shadow.popover": "#00000080",
-    "shadow.sheet": "#00000099"
+    "shadow.sheet": "#00000099",
+    "shadow.raised": "#00000080"
   },
   "light": {
     "surface.base": "#f5f4f7",
@@ -116,8 +118,10 @@
     "terminal.bright-cyan": "#0e545c",
     "terminal.bright-white": "#ffffff",
     "scrim": "#16141c40",
+    "shadow.panel": "#16141c17",
     "shadow.popover": "#16141c1f",
-    "shadow.sheet": "#16141c2e"
+    "shadow.sheet": "#16141c2e",
+    "shadow.raised": "#16141c30"
   },
   "scale": {
     "text.size": 13,

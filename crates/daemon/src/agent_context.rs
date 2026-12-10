@@ -91,6 +91,11 @@ You are session {session} in topic {topic}, also in $TECTR_SESSION and $TECTR_TO
          into it
 - `{cli} new-session`, `{cli} prompt SESSION TEXT`, `{cli} watch SESSION`: start other \
          agents and talk to them
+- `{cli} move-topic new --branch NAME`: when the user asks you to work in a worktree, move \
+         your topic and this conversation to a new one, naming the branch the way the repo \
+         names its branches. `--carry` takes uncommitted changes along, `--latest` starts \
+         from origin's default branch instead of the current commit. End your turn right \
+         after: you start again in the new folder and carry on there
 Run `{cli} help` or `{cli} help COMMAND` for the other commands and for details."
     )
 }

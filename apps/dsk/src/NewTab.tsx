@@ -1,149 +1,174 @@
 import { useEffect, useRef } from "react";
-import { type AgentChoice, type AgentDraft, AgentForm } from "./AgentForm";
-import { errorText, request } from "./engine";
+import { type Provider, request } from "./engine";
 import { ImportConversation } from "./ImportConversation";
 import { act, type ActionId } from "./keybinds";
 import { focusPane, inPane } from "./keys";
+import { startingSettings } from "./model";
 import type { TopicEntry } from "./model";
 import { Icon, type IconName } from "./ui/Icon";
 import { Keys } from "./ui/StatusIcon";
 
-export type TabKind = "agent" | "terminal" | "diff" | "import";
+/** What can be opened from a new tab. An agent comes with its provider, or none when the device
+ * has none yet, which is a trip to its settings instead. */
+export type TabChoice =
+  | { kind: "agent"; provider: Provider | undefined }
+  | { kind: "terminal" }
+  | { kind: "diff" }
+  | { kind: "import" };
 
-/** What this client has done in a topic's new tab: the kind chosen, if any, and the draft for
- * an agent, which stays when you go back to choosing. */
+/** What this client has done in a topic's new tab: whether it's on the import page. */
 export interface NewTabState {
-  kind: TabKind | null;
-  agent: AgentDraft;
+  importing: boolean;
 }
 
-export const NEW_TAB_STATE: NewTabState = { kind: null, agent: {} };
+export const NEW_TAB_STATE: NewTabState = { importing: false };
 
-interface Kind {
-  kind: TabKind;
+interface Row {
+  id: string;
   label: string;
   icon: IconName;
   /** The letter that opens it, for the kinds opened often enough to have one. */
   action?: ActionId;
-  built: boolean;
+  meta?: string;
+  choice: TabChoice;
 }
 
-// Importing is rare, so it has no letter: arrows and Enter, or a click, reach it.
-const KINDS: Kind[] = [
-  { kind: "agent", label: "Agent", icon: "agent", action: "new_tab.agent", built: true },
-  { kind: "terminal", label: "Terminal", icon: "terminal", action: "new_tab.terminal", built: true },
-  { kind: "diff", label: "Diff", icon: "diff", action: "new_tab.diff", built: true },
-  { kind: "import", label: "Import a conversation", icon: "import", built: true },
-];
+/** One row per agent the device has, so choosing one starts it with nothing more to pick. Its
+ * model, effort and mode are the provider's defaults until the message box's settings change
+ * them. Only the first agent has the letter. Importing is rare, so it has none: arrows and
+ * Enter, or a click, reach it. */
+function rowsFor(providers: Provider[]): Row[] {
+  const agents: Row[] =
+    providers.length === 0
+      ? [
+          {
+            id: "agent",
+            label: "Agent",
+            icon: "agent",
+            action: "new_tab.agent",
+            meta: "Add a provider",
+            choice: { kind: "agent", provider: undefined },
+          },
+        ]
+      : providers.map((provider, index) => ({
+          id: `agent/${provider.agent}`,
+          // Which agent only needs saying when there's a choice of them.
+          label: providers.length > 1 ? provider.name : "Agent",
+          icon: "agent",
+          action: index === 0 ? "new_tab.agent" : undefined,
+          choice: { kind: "agent", provider },
+        }));
+  return [
+    ...agents,
+    {
+      id: "terminal",
+      label: "Terminal",
+      icon: "terminal",
+      action: "new_tab.terminal",
+      choice: { kind: "terminal" },
+    },
+    { id: "diff", label: "Diff", icon: "diff", action: "new_tab.diff", choice: { kind: "diff" } },
+    { id: "import", label: "Import a conversation", icon: "import", choice: { kind: "import" } },
+  ];
+}
 
-/** Where a topic's next tab starts: choose what it is, then set it up. Choosing is a list
- * rather than a form, so kinds that need no setup open straight away. */
+/** Starts an agent in the topic with the provider's defaults and answers with its tab's ID. It
+ * gets no prompt, so its slash commands are listed by the time the first message is typed. */
+export async function startAgent(machineId: string, topicId: string, provider: Provider) {
+  const settings = startingSettings(provider);
+  if (!settings) throw new Error(`${provider.name} offers no permission mode`);
+  const started = await request(machineId, {
+    command: "start_session",
+    topic_id: topicId,
+    agent: provider.agent,
+    ...settings,
+  });
+  if (started.output !== "session") throw new Error("The daemon didn't start an agent");
+  return started.session.id;
+}
+
+/** Where a topic's next tab starts: choose what it is. Nothing here needs setting up, so
+ * choosing opens it, except importing, which is a page of its own. */
 export function NewTab({
   entry,
   online,
   state,
   onState,
-  onSettings,
-  onTerminal,
-  onDiff,
+  onChoose,
   onImport,
-  onStarted,
-  onStalled,
 }: {
   entry: TopicEntry;
   /** Nothing can be opened on a device that's away. */
   online: boolean;
   state: NewTabState;
   onState: (state: NewTabState) => void;
-  onSettings: (machineId: string) => void;
-  /** A terminal needs no setup, so choosing one opens it. */
-  onTerminal: () => void;
-  /** Neither does a diff. */
-  onDiff: () => void;
+  /** Opens the agent, terminal or diff in the new tab's place. */
+  onChoose: (choice: TabChoice) => void;
   /** Carries on a Claude Code or Codex conversation here, chosen in the tab. */
   onImport: (agent: string, id: string) => void;
-  onStarted: (sessionId: string) => void;
-  /** The agent started but its prompt didn't reach it, so starting again would make another. */
-  onStalled: (sessionId: string, reason: string) => void;
 }) {
-  const { machineId, topic } = entry;
-
-  const choose = (kind: TabKind) => {
-    if (!online || !KINDS.some((k) => k.kind === kind && k.built)) return;
-    if (kind === "terminal") {
-      onTerminal();
-      return;
-    }
-    if (kind === "diff") {
-      onDiff();
-      return;
-    }
-    onState({ ...state, kind });
-    focusPane();
-  };
-
-  const start = async (choice: AgentChoice) => {
-    const started = await request(machineId, {
-      command: "start_session",
-      topic_id: topic.id,
-      agent: choice.agent,
-      mode: choice.mode,
-      model: choice.model,
-      effort: choice.effort,
-    });
-    if (started.output !== "session") throw new Error("The daemon didn't start an agent");
-    try {
-      await request(machineId, {
-        command: "send_prompt",
-        session_id: started.session.id,
-        text: choice.text,
-        images: choice.images,
-      });
-      onStarted(started.session.id);
-    } catch (reason) {
-      onStalled(started.session.id, errorText(reason));
-    }
-  };
-
-  if (state.kind === "import") {
+  if (state.importing) {
     return (
       <ImportConversation
         entry={entry}
         onImport={onImport}
         onBack={() => {
-          onState({ ...state, kind: null });
+          onState({ importing: false });
           focusPane();
         }}
       />
     );
   }
-  if (state.kind === "agent") {
-    return (
-      <AgentForm
-        device={entry.device}
-        draft={state.agent}
-        onDraft={(change) => onState({ ...state, agent: { ...state.agent, ...change } })}
-        onStart={start}
-        onCancel={() => {
-          onState({ ...state, kind: null });
-          focusPane();
+  return (
+    <div className="pane create">
+      <TabKinds
+        providers={entry.device.state?.providers ?? []}
+        disabled={!online}
+        onChoose={(choice) => {
+          if (choice.kind === "import") {
+            onState({ importing: true });
+            focusPane();
+          } else {
+            onChoose(choice);
+          }
         }}
-        onSettings={onSettings}
       />
-    );
-  }
-  return <Kinds online={online} onChoose={choose} />;
+    </div>
+  );
 }
 
-function Kinds({ online, onChoose }: { online: boolean; onChoose: (kind: TabKind) => void }) {
+/** The list of what a tab can be, shared by a new tab and the new topic screen. It's a list
+ * rather than a form, so whatever is chosen opens straight away. */
+export function TabKinds({
+  providers,
+  disabled,
+  autoFocus = false,
+  onChoose,
+  onCancel,
+}: {
+  providers: Provider[];
+  disabled: boolean;
+  autoFocus?: boolean;
+  onChoose: (choice: TabChoice) => void;
+  /** What `new_topic.cancel` does, on the screen that has one. */
+  onCancel?: () => void;
+}) {
   const list = useRef<HTMLDivElement>(null);
+  const rows = rowsFor(providers);
   // Read through a ref, because the listener is added once.
-  const chooseRef = useRef(onChoose);
-  chooseRef.current = onChoose;
+  const latest = useRef({ rows, disabled, onChoose, onCancel });
+  latest.current = { rows, disabled, onChoose, onCancel };
+
+  useEffect(() => {
+    if (!autoFocus) return;
+    list.current?.querySelector<HTMLElement>("button:not(:disabled)")?.focus();
+  }, []);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (!inPane(event)) return;
+      const { rows, disabled, onChoose, onCancel } = latest.current;
+      if (onCancel && act(event, "new_topic.cancel", onCancel)) return;
       const choices = [...(list.current?.querySelectorAll("button:not(:disabled)") ?? [])];
       const focused = choices.findIndex((button) => button === document.activeElement);
       const move = (step: number) => {
@@ -151,10 +176,19 @@ function Kinds({ online, onChoose }: { online: boolean; onChoose: (kind: TabKind
         const next = choices[(from + step + choices.length) % choices.length];
         if (next instanceof HTMLElement) next.focus();
       };
-      const handled = KINDS.some(
-        ({ kind, action }) => action !== undefined && act(event, action, () => chooseRef.current(kind)),
+      const handled = rows.some(
+        ({ action, choice }) =>
+          action !== undefined && act(event, action, () => !disabled && onChoose(choice)),
       );
       if (handled) return;
+      // A control beside the list, like the new topic screen's pickers, keeps its own Enter
+      // and arrows.
+      const { activeElement } = document;
+      const beside =
+        activeElement instanceof HTMLElement &&
+        activeElement !== document.body &&
+        !list.current?.contains(activeElement);
+      if (beside) return;
       if (act(event, "new_tab.up", () => move(-1))) return;
       if (act(event, "new_tab.down", () => move(1))) return;
       act(event, "new_tab.confirm", () => {
@@ -167,24 +201,22 @@ function Kinds({ online, onChoose }: { online: boolean; onChoose: (kind: TabKind
   }, []);
 
   return (
-    <div className="pane create">
-      <div ref={list} className="new-tab" role="menu" aria-label="New tab">
-        {KINDS.map((k) => (
-          <button
-            key={k.kind}
-            type="button"
-            role="menuitem"
-            className="new-tab-kind"
-            disabled={!k.built || !online}
-            onClick={() => onChoose(k.kind)}
-          >
-            <Icon name={k.icon} />
-            <span className="name">{k.label}</span>
-            {!k.built && <span className="meta">Not built yet</span>}
-            {k.action && <Keys action={k.action} />}
-          </button>
-        ))}
-      </div>
+    <div ref={list} className="new-tab" role="menu" aria-label="New tab">
+      {rows.map((row) => (
+        <button
+          key={row.id}
+          type="button"
+          role="menuitem"
+          className="new-tab-kind"
+          disabled={disabled}
+          onClick={() => onChoose(row.choice)}
+        >
+          <Icon name={row.icon} />
+          <span className="name">{row.label}</span>
+          {row.meta && <span className="meta">{row.meta}</span>}
+          {row.action && <Keys action={row.action} />}
+        </button>
+      ))}
     </div>
   );
 }

@@ -62,6 +62,10 @@ async fn run() -> Result<()> {
     };
 
     let mut config = Config::new(data_dir, args.port);
+    // Beside the person's own checkouts, where they can find them.
+    if let Some(home) = dirs::home_dir() {
+        config.worktrees = home.join("Developer").join("worktrees");
+    }
     config.cli = cli_beside_daemon();
     for agent in &args.agents {
         let (name, launcher) = parse_agent(agent)?;

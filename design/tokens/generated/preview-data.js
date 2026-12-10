@@ -226,6 +226,16 @@ window.TECTR = {
         "type": "color",
         "value": "#0504088c"
       },
+      "shadow.panel": {
+        "type": "shadow",
+        "value": {
+          "color": "#00000059",
+          "offsetX": 0,
+          "offsetY": 2,
+          "blur": 10,
+          "spread": 0
+        }
+      },
       "shadow.popover": {
         "type": "shadow",
         "value": {
@@ -243,6 +253,16 @@ window.TECTR = {
           "offsetX": 0,
           "offsetY": 16,
           "blur": 48,
+          "spread": 0
+        }
+      },
+      "shadow.raised": {
+        "type": "shadow",
+        "value": {
+          "color": "#00000080",
+          "offsetX": 0,
+          "offsetY": 0,
+          "blur": 24,
           "spread": 0
         }
       }
@@ -472,6 +492,16 @@ window.TECTR = {
         "type": "color",
         "value": "#16141c40"
       },
+      "shadow.panel": {
+        "type": "shadow",
+        "value": {
+          "color": "#16141c17",
+          "offsetX": 0,
+          "offsetY": 2,
+          "blur": 10,
+          "spread": 0
+        }
+      },
       "shadow.popover": {
         "type": "shadow",
         "value": {
@@ -489,6 +519,16 @@ window.TECTR = {
           "offsetX": 0,
           "offsetY": 16,
           "blur": 48,
+          "spread": 0
+        }
+      },
+      "shadow.raised": {
+        "type": "shadow",
+        "value": {
+          "color": "#16141c30",
+          "offsetX": 0,
+          "offsetY": 0,
+          "blur": 24,
           "spread": 0
         }
       }

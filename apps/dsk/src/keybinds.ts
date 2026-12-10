@@ -153,8 +153,6 @@ export type ActionId =
   | "diff.commit"
   | "commit.send"
   | "commit.cancel"
-  | "new_topic.start"
-  | "new_topic.newline"
   | "new_topic.cancel"
   | "sheet.submit"
   | "sheet.cancel"
@@ -289,7 +287,7 @@ export const toggleVim = () => saveAppearance("vim.enabled", !vimOn());
 
 let triedTheme: string | null = null;
 
-/** Tries out a value everywhere it shows, including the native title bar, without saving it.
+/** Tries out a value everywhere it shows, including the window behind the page, without saving it.
  * Null goes back to the settings. */
 export function tryAppearance(preview: AppearancePreview | null) {
   previewAppearance(preview);
@@ -321,7 +319,6 @@ export function titled(text: string, id: ActionId): string {
 // without a modifier in a text field is just typing.
 const TEXT_CONTEXTS = new Set([
   "composer",
-  "new_topic",
   "sheet",
   // Lists you search by typing, like importing a conversation, move from their search box.
   "picker",

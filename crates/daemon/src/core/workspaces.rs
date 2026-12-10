@@ -183,7 +183,7 @@ impl Core {
                 let _ = std::fs::remove_file(self.terminal_history(&terminal.id));
             }
         }
-        let folder = self.data_dir.join("worktrees").join(&id.0);
+        let folder = self.worktrees.join(super::repo_folder_name(&repo));
         let cleanup = tokio::spawn(async move {
             discard_worktrees(repo, owned, vec![]).await;
             // Only once it's empty, so nothing left in it is lost.

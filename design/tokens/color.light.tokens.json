@@ -76,7 +76,9 @@
   },
   "shadow": {
     "$type": "shadow",
+    "panel": { "$value": { "color": "#16141c17", "offsetX": 0, "offsetY": 2, "blur": 10, "spread": 0 } },
     "popover": { "$value": { "color": "#16141c1f", "offsetX": 0, "offsetY": 8, "blur": 24, "spread": 0 } },
-    "sheet": { "$value": { "color": "#16141c2e", "offsetX": 0, "offsetY": 16, "blur": 48, "spread": 0 } }
+    "sheet": { "$value": { "color": "#16141c2e", "offsetX": 0, "offsetY": 16, "blur": 48, "spread": 0 } },
+    "raised": { "$value": { "color": "#16141c30", "offsetX": 0, "offsetY": 0, "blur": 24, "spread": 0 } }
   }
 }

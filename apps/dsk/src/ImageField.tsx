@@ -403,11 +403,14 @@ export function PromptBubble({
   text,
   images,
   onOpen,
+  actions,
 }: {
   machineId: string;
   text: string;
   images: PromptImage[];
   onOpen: OpenImages;
+  /** Controls under the message. */
+  actions?: ReactNode;
 }) {
   const [peek, setPeek] = useState<Peek | null>(null);
   const showThumbs = useThumbnails("conversation.images.transcript");
@@ -462,6 +465,7 @@ export function PromptBubble({
           )}
         </div>
       )}
+      {actions}
       {peek && <ImagePeek machineId={machineId} peek={peek} />}
     </div>
   );

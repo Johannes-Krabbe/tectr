@@ -127,7 +127,7 @@ export function SettingsLayout({
 
   return (
     <>
-      <aside className="settings-side">
+      <aside className="settings-side" data-tauri-drag-region>
         <h1 className="settings-side-heading">Settings</h1>
         <nav ref={list} className="tree" aria-label="Settings sections" onKeyDown={onListKey}>
           {nav.groups.map((group) => (

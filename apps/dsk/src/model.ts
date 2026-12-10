@@ -235,6 +235,22 @@ export function modelLabel(provider: Provider, model: ProviderModel): string {
   return model.id === provider.recommended_model ? `${model.name} (recommended)` : model.name;
 }
 
+/** What a new agent starts with: the provider's defaults, which the message box's settings
+ * change once it's running. Undefined when the provider offers no permission mode at all. */
+export function startingSettings(
+  provider: Provider,
+): { mode: PermissionMode; model: string | null; effort: string | null } | undefined {
+  const mode = defaultMode(provider.modes);
+  if (mode === undefined) return undefined;
+  const model =
+    provider.models.find((m) => m.id === provider.default_model) ?? provider.models[0];
+  return {
+    mode,
+    model: model?.id ?? null,
+    effort: (model && defaultEffort(provider, model)?.id) ?? null,
+  };
+}
+
 /** The provider's default effort, or a middle level if this model doesn't have it. */
 export function defaultEffort(
   provider: Provider,
@@ -487,7 +503,15 @@ export interface Activity {
 }
 
 export type TranscriptItem =
-  | { kind: "prompt"; key: number; text: string; images: PromptImage[] }
+  | {
+      kind: "prompt";
+      key: number;
+      text: string;
+      images: PromptImage[];
+      /** Where redoing it goes back to, or `null` when it came while the agent was already
+       * answering, which leaves no point just before it. */
+      back: GoesBack | null;
+    }
   | { kind: "message"; key: number; text: string }
   | Activity
   | { kind: "note"; key: number; text: string; failed?: boolean }
@@ -506,6 +530,10 @@ export type TranscriptItem =
   /** Subagents that came back between the agent's messages, with how long each took. */
   | { kind: "subagents_back"; key: number; back: { id: string; tookMs: number }[] };
 
+/** Where redoing a message goes back to: the start, or an answer that can or can't be branched
+ * from. */
+export type GoesBack = "start" | "branchable" | "unbranchable";
+
 /** Where an answer finished, which can be branched from when the agent said where. `note` says
  * how it stopped, if that wasn't the usual way. */
 export interface AnswerEnd {
@@ -513,6 +541,8 @@ export interface AnswerEnd {
   key: number;
   note?: string;
   branchable: boolean;
+  /** The message that started this answer, to redo it, or `null` when none did. */
+  redo: { prompt: number; back: GoesBack } | null;
 }
 
 const STOP_NOTES: Record<string, string> = {
@@ -560,6 +590,9 @@ export function foldTranscript(events: SessionEvent[], view: string | null = nul
   let previousAt: number | null = null;
   let requestsOpen = 0;
   let waitingSince = 0;
+  let previousEnd: GoesBack = "start";
+  // The message that started the answer under way, if one did.
+  let started: number | null = null;
 
   const activity = (seq: number, at: number): Activity => {
     if (!open) {
@@ -614,7 +647,14 @@ export function foldTranscript(events: SessionEvent[], view: string | null = nul
     switch (kind.event) {
       case "user_prompt":
         close(at);
-        items.push({ kind: "prompt", key: seq, text: kind.text, images: kind.images ?? [] });
+        items.push({
+          kind: "prompt",
+          key: seq,
+          text: kind.text,
+          images: kind.images ?? [],
+          back: started === null ? previousEnd : null,
+        });
+        started ??= seq;
         break;
       case "agent_message": {
         close(at);
@@ -670,7 +710,9 @@ export function foldTranscript(events: SessionEvent[], view: string | null = nul
         if (view === null) break;
         close(at);
         if (kind.to === view) {
-          upsert(`message:${kind.id}`, { kind: "prompt", key: seq, text: kind.text, images: [] });
+          // The parent sent it, so there's nothing of yours to redo.
+          const task = { kind: "prompt" as const, key: seq, text: kind.text, images: [], back: null };
+          upsert(`message:${kind.id}`, task);
         } else if (kind.from === view) {
           upsert(`message:${kind.id}`, { kind: "message", key: seq, text: kind.text });
         }
@@ -743,12 +785,16 @@ export function foldTranscript(events: SessionEvent[], view: string | null = nul
         break;
       case "turn_ended": {
         close(at);
+        const branchable = kind.last_message !== undefined;
         items.push({
           kind: "answer_end",
           key: seq,
           note: STOP_NOTES[kind.stop_reason],
-          branchable: kind.last_message !== undefined,
+          branchable,
+          redo: started === null ? null : { prompt: started, back: previousEnd },
         });
+        previousEnd = branchable ? "branchable" : "unbranchable";
+        started = null;
         break;
       }
       case "error":
@@ -898,6 +944,24 @@ export function branchBlocked(
   if (!online) return "The device is offline";
   if (!provider?.can_fork) return `${provider?.name ?? agent} can't branch sessions`;
   if (!item.branchable) return "The agent didn't say where this answer ends, so it can't be branched";
+  return undefined;
+}
+
+/** Why a message can't be redone or edited, or `undefined` when it can. */
+export function redoBlocked(
+  back: GoesBack | null,
+  provider: Provider | undefined,
+  agent: string,
+  online: boolean,
+): string | undefined {
+  if (!online) return "The device is offline";
+  if (back === null) return "It came while the agent was answering, so there's no going back to just before it";
+  // Going back to the start needs no copy of the agent's session.
+  if (back === "start") return undefined;
+  if (!provider?.can_fork) return `${provider?.name ?? agent} can't go back to an earlier answer`;
+  if (back === "unbranchable") {
+    return "The agent didn't say where the answer before ends, so it can't go back there";
+  }
   return undefined;
 }
 

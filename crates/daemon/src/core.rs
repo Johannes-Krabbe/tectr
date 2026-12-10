@@ -15,10 +15,11 @@ use anyhow::{Context, Result};
 use protocol::{
     AgentCommand, Approval, ApprovalId, ArchiveRisk, Command, CommandError, CommandOutput,
     DaemonState, DeviceSettings, ErrorCode, MAX_KEEP_AWAKE_SECS, Machine, MachineId, MoveTarget,
-    PermissionMode, PermissionOption, PermissionOutcome, PromptImage, Provider, ProviderCandidate,
-    QuestionAnswer, QuestionId, Session, SessionEvent, SessionEventKind, SessionId, SessionRef,
-    SessionStatus, StateChange, StopReason, Terminal, TerminalColors, TerminalId, TerminalStatus,
-    ToolCallPatch, Topic, TopicId, Workspace, WorkspaceId, Worktree, WorktreeId, WorktreeRisk,
+    NoticeSeverity, PermissionMode, PermissionOption, PermissionOutcome, PromptImage, Provider,
+    ProviderCandidate, QuestionAnswer, QuestionId, Session, SessionEvent, SessionEventKind,
+    SessionId, SessionRef, SessionStatus, StateChange, StopReason, Terminal, TerminalColors,
+    TerminalId, TerminalStatus, ToolCallPatch, Topic, TopicId, Workspace, WorkspaceId, Worktree,
+    WorktreeId, WorktreeRisk,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -130,6 +131,9 @@ struct LiveSession {
     mcp_fingerprint: String,
     /// Its servers changed while it was busy, so it stops once it's done.
     mcp_stale: bool,
+    /// It moved its own topic during this turn, so once the turn ends it starts again in the
+    /// new folder.
+    moved: bool,
     /// A message steered into a turn the agent had already finished, which goes once this
     /// daemon hears the turn end, or one sent while the agent compacted.
     queued: Option<Prompt>,
@@ -189,6 +193,8 @@ pub struct Core {
     inner: Mutex<Inner>,
     signals: broadcast::Sender<Signal>,
     data_dir: PathBuf,
+    /// Where new worktrees go: `<repo folder name>/<branch>` inside it.
+    worktrees: PathBuf,
     images: Images,
     /// What the machine is called until someone names it.
     hostname: String,
@@ -241,6 +247,7 @@ pub struct CoreOptions {
     pub agent_cli: Option<AgentCli>,
     pub network: Network,
     pub client_silence: Duration,
+    pub worktrees: PathBuf,
 }
 
 impl Core {
@@ -256,6 +263,7 @@ impl Core {
             agent_cli,
             network,
             client_silence,
+            worktrees,
         } = options;
         let store = Store::open(&data_dir.join("tectr.db"))?;
         let remote_key = store.remote_key(|| {
@@ -294,6 +302,7 @@ impl Core {
             inner: Mutex::new(inner),
             signals,
             data_dir: data_dir.to_owned(),
+            worktrees,
             images: Images::new(data_dir),
             hostname,
             agents,
@@ -379,8 +388,9 @@ impl Core {
                 workspace_id,
                 name,
                 at_root,
+                branch,
             } => {
-                self.create_topic(&workspace_id, name.as_deref(), at_root)
+                self.create_topic(&workspace_id, name.as_deref(), at_root, branch.as_deref())
                     .await
             }
             Command::RenameTopic { topic_id, name } => self.rename_topic(&topic_id, &name),
@@ -394,7 +404,11 @@ impl Core {
                 topic_id,
                 to,
                 force,
-            } => self.move_topic(&topic_id, to, force).await,
+                by_session,
+            } => {
+                self.move_topic(&topic_id, to, force, by_session.as_ref())
+                    .await
+            }
             Command::StartSession {
                 topic_id,
                 agent,
@@ -592,6 +606,11 @@ impl Core {
                 session_id,
                 after_seq,
             } => self.fork_session(&session_id, after_seq),
+            Command::RedoPrompt {
+                session_id,
+                prompt_seq,
+                edit,
+            } => self.redo_prompt(&session_id, prompt_seq, edit),
             Command::StartPairing => self.start_pairing().await,
             Command::ConfirmPairing { digits } => self.confirm_pairing(&digits),
             Command::CancelPairing => Ok(self.cancel_pairing()),
@@ -659,6 +678,7 @@ impl Core {
         workspace_id: &WorkspaceId,
         name: Option<&str>,
         at_root: bool,
+        branch: Option<&str>,
     ) -> Result<CommandOutput, CommandError> {
         let auto_named = name.is_none();
         let (repo, name) = {
@@ -681,29 +701,19 @@ impl Core {
 
         let topic_id = crate::new_id();
         let (path, branch) = if at_root {
+            if branch.is_some() {
+                return Err(invalid("a topic in the repo itself uses the branch it has"));
+            }
             let branch = git::current_branch(&repo).await.map_err(internal)?;
-            (repo, branch)
+            (repo.display().to_string(), branch)
         } else {
-            let unique = format!("{}-{}", git::slug(&name), &topic_id[..6]);
-            let branch = format!("tectr/{unique}");
-            let path = self
-                .data_dir
-                .join("worktrees")
-                .join(&workspace_id.0)
-                .join(&unique);
-            git::add_worktree(&repo, &path, &branch, "HEAD")
-                .await
-                .map_err(internal)?;
-            // macOS temp directories are symlinks. Agents should see the real path.
-            let path = tokio::fs::canonicalize(&path)
-                .await
-                .map_err(|e| internal(e.into()))?;
-            (path, branch)
+            self.add_topic_worktree(&repo, &name, branch, &topic_id, "HEAD")
+                .await?
         };
 
         let worktree = Worktree {
             id: crate::new_id().as_str().into(),
-            path: path.display().to_string(),
+            path,
             branch,
         };
         let topic = Topic {
@@ -970,20 +980,25 @@ impl Core {
         topic_id: &TopicId,
         to: MoveTarget,
         force: bool,
+        by_session: Option<&SessionId>,
     ) -> Result<CommandOutput, CommandError> {
         let _changing = self.worktree_changes.lock().await;
-        let (workspace_id, repo, topic) = {
+        let (repo, topic, mover) = {
             let inner = self.lock();
-            let found = inner.topic_with_repo(topic_id)?;
-            inner.check_idle(&found.2, force)?;
-            found
+            let (_, repo, topic) = inner.topic_with_repo(topic_id)?;
+            // Only an agent of this topic can be moving itself.
+            let mover = by_session
+                .filter(|id| topic.sessions.iter().any(|s| &s.id == *id))
+                .cloned();
+            inner.check_idle(&topic, force, mover.as_ref())?;
+            (repo, topic, mover)
         };
         let current = topic
             .worktree()
             .ok_or_else(|| internal(anyhow::anyhow!("the topic has no folder")))?
             .clone();
         let existing = match &to {
-            MoveTarget::NewWorktree => None,
+            MoveTarget::NewWorktree { .. } => None,
             MoveTarget::Root => topic
                 .worktrees
                 .iter()
@@ -1000,32 +1015,36 @@ impl Core {
             MoveTarget::Unknown => return Err(invalid("this daemon doesn't know that place")),
         };
         if existing.as_ref().is_some_and(|w| w.id == current.id) {
-            return Ok(CommandOutput::Done);
+            return Ok(CommandOutput::Moved { worktree: current });
         }
-        let target = match existing {
-            Some(worktree) if Path::new(&worktree.path).exists() => worktree,
-            Some(worktree) => {
+        let target = match (existing, to) {
+            (Some(worktree), _) if Path::new(&worktree.path).exists() => worktree,
+            (Some(worktree), _) => {
                 return Err(invalid(format!("{} no longer exists", worktree.path)));
             }
-            None if matches!(to, MoveTarget::Root) => Worktree {
+            (
+                None,
+                MoveTarget::NewWorktree {
+                    branch,
+                    latest,
+                    carry,
+                },
+            ) => {
+                self.fresh_worktree(
+                    &repo,
+                    &topic.name,
+                    &current,
+                    branch.as_deref(),
+                    latest,
+                    carry,
+                )
+                .await?
+            }
+            (None, _) => Worktree {
                 id: crate::new_id().as_str().into(),
                 path: repo.display().to_string(),
                 branch: git::current_branch(&repo).await.map_err(internal)?,
             },
-            None => {
-                let start = git::head_commit(Path::new(&current.path))
-                    .await
-                    .map_err(internal)?;
-                let id = crate::new_id();
-                let (path, branch) = self
-                    .add_topic_worktree(&repo, &workspace_id, &topic.name, &id, &start)
-                    .await?;
-                Worktree {
-                    id: id.as_str().into(),
-                    path,
-                    branch,
-                }
-            }
         };
 
         let mut inner = self.lock();
@@ -1043,6 +1062,14 @@ impl Core {
             .set_topic_worktree(topic_id, &target.id)
             .map_err(internal)?;
         for session in &topic.sessions {
+            // Stopping the agent that asked would end its turn before it heard the answer.
+            if mover.as_ref() == Some(&session.id)
+                && let Some(live) = inner.live.get_mut(&session.id)
+                && (live.turn_active || live.autonomous)
+            {
+                live.moved = true;
+                continue;
+            }
             let running = inner.is_running(session);
             if let Some(task) = inner.stop_agent(&session.id) {
                 inner.keep_closing(task);
@@ -1053,28 +1080,77 @@ impl Core {
         }
         inner.emit(StateChange::WorktreesChanged {
             topic_id: topic_id.clone(),
-            worktree_id: target.id,
+            worktree_id: target.id.clone(),
             worktrees,
         });
-        Ok(CommandOutput::Done)
+        Ok(CommandOutput::Moved { worktree: target })
     }
 
-    /// A new branch from `start` in a new folder in the data directory, named after the topic.
+    /// Makes the worktree a topic moves to, from where it is now or from origin, and takes the
+    /// uncommitted changes along when `carry` says so. Nothing is left behind if that fails.
+    #[allow(clippy::too_many_arguments)]
+    async fn fresh_worktree(
+        &self,
+        repo: &Path,
+        topic_name: &str,
+        current: &Worktree,
+        branch: Option<&str>,
+        latest: bool,
+        carry: bool,
+    ) -> Result<Worktree, CommandError> {
+        let from = Path::new(&current.path);
+        let start = if latest {
+            git::latest_default(repo).await.map_err(internal)?
+        } else {
+            git::head_commit(from).await.map_err(internal)?
+        };
+        let id = crate::new_id();
+        let (path, branch) = self
+            .add_topic_worktree(repo, topic_name, branch, &id, &start)
+            .await?;
+        if carry && let Err(error) = carry_changes(from, Path::new(&path)).await {
+            if let Err(error) = git::discard_worktree(repo, Path::new(&path), &branch).await {
+                tracing::error!("failed to remove a worktree nothing moved to: {error:#}");
+            }
+            return Err(error);
+        }
+        Ok(Worktree {
+            id: id.as_str().into(),
+            path,
+            branch,
+        })
+    }
+
+    /// Where a worktree of `repo` on `branch` goes. Slashes in the branch would nest folders,
+    /// so they become dashes.
+    fn worktree_path(&self, repo: &Path, branch: &str) -> PathBuf {
+        self.worktrees
+            .join(repo_folder_name(repo))
+            .join(branch.replace('/', "-"))
+    }
+
+    /// A new branch from `start` in a new worktree folder, named after the topic unless
+    /// `branch` names it.
     async fn add_topic_worktree(
         &self,
         repo: &Path,
-        workspace_id: &WorkspaceId,
-        name: &str,
+        topic_name: &str,
+        branch: Option<&str>,
         id: &str,
         start: &str,
     ) -> Result<(String, String), CommandError> {
-        let unique = format!("{}-{}", git::slug(name), &id[..6]);
-        let branch = format!("tectr/{unique}");
-        let path = self
-            .data_dir
-            .join("worktrees")
-            .join(&workspace_id.0)
-            .join(&unique);
+        let branch = match branch.map(str::trim) {
+            Some("") => return Err(invalid("a branch needs a name")),
+            Some(branch) => branch.to_owned(),
+            None => format!("tectr/{}-{}", git::slug(topic_name), &id[..6]),
+        };
+        if git::branch_exists(repo, &branch).await {
+            return Err(invalid(format!("a branch called {branch} already exists")));
+        }
+        let path = self.worktree_path(repo, &branch);
+        if path.exists() {
+            return Err(invalid(format!("{} already exists", path.display())));
+        }
         git::add_worktree(repo, &path, &branch, start)
             .await
             .map_err(internal)?;
@@ -1177,13 +1253,25 @@ impl Core {
             unread: false,
             opened_at_ms: now_ms(),
         };
+        self.add_session(&mut inner, &topic_id, &session, &cwd)?;
+        Ok(CommandOutput::Session { topic_id, session })
+    }
+
+    /// Adds a tab with no history in a topic, and starts its agent in `cwd`.
+    fn add_session(
+        self: &Arc<Self>,
+        inner: &mut Inner,
+        topic_id: &protocol::TopicId,
+        session: &Session,
+        cwd: &str,
+    ) -> Result<(), CommandError> {
         inner
             .store
-            .insert_session(&topic_id, &session)
+            .insert_session(topic_id, session)
             .map_err(internal)?;
         inner
             .store
-            .set_agent_cwd(&session.id, &cwd)
+            .set_agent_cwd(&session.id, cwd)
             .map_err(internal)?;
         inner.emit(StateChange::SessionAdded {
             topic_id: topic_id.clone(),
@@ -1195,9 +1283,7 @@ impl Core {
                 status: SessionStatus::Starting,
             },
         );
-        self.spawn_agent(&mut inner, &session, false)
-            .map_err(internal)?;
-        Ok(CommandOutput::Session { topic_id, session })
+        self.spawn_agent(inner, session, false).map_err(internal)
     }
 
     async fn detect_providers(&self) -> CommandOutput {
@@ -1401,6 +1487,7 @@ impl Core {
                 mcp: mcp_ids,
                 mcp_fingerprint,
                 mcp_stale: false,
+                moved: false,
             },
         );
         Ok(())
@@ -1468,8 +1555,13 @@ impl Core {
             .folder_of(session_id)
             .ok_or_else(|| internal(anyhow::anyhow!("the session's topic has no folder")))?
             .clone();
-        let told = inner.store.agent_cwd(session_id).map_err(internal)?;
-        let mut sent = match &told {
+        // An agent that moved itself still runs in the old folder until its turn ends, and is
+        // told once it starts again in the new one.
+        let told = match inner.live.get(session_id) {
+            Some(live) if live.moved => None,
+            _ => Some(inner.store.agent_cwd(session_id).map_err(internal)?),
+        };
+        let mut sent = match told.as_ref().and_then(Option::as_ref) {
             Some(old) if old != &folder.path => moved_note(old, &folder),
             _ => String::new(),
         };
@@ -1501,7 +1593,8 @@ impl Core {
                 .send(command)
                 .map_err(|_| internal(anyhow::anyhow!("the agent has just exited")))?;
         }
-        if told.as_ref() != Some(&folder.path)
+        if let Some(told) = told
+            && told.as_ref() != Some(&folder.path)
             && let Err(error) = inner.store.set_agent_cwd(session_id, &folder.path)
         {
             tracing::error!(%session_id, "failed to store the agent's folder: {error:#}");
@@ -2172,12 +2265,18 @@ impl Core {
     }
 
     pub fn turn_ended(
-        &self,
+        self: &Arc<Self>,
         id: &SessionId,
         result: Result<StopReason, String>,
         last_message: Option<String>,
     ) {
+        let finished = matches!(result, Ok(StopReason::EndTurn));
         let mut inner = self.lock();
+        // An agent that moved itself and carries on straight away was never done.
+        let restarts = inner
+            .live
+            .get(id)
+            .is_some_and(|live| live.moved && (finished || live.queued.is_some()));
         // Background work can still be asking for something after a turn ends.
         // The session then keeps waiting until that's answered.
         let still_waiting = inner.live.get_mut(id).is_some_and(|live| {
@@ -2199,7 +2298,9 @@ impl Core {
                 } else {
                     SessionStatus::Done
                 };
-                inner.set_status(id, status);
+                if !restarts {
+                    inner.set_status(id, status);
+                }
             }
             Err(message) => {
                 inner.append(id, SessionEventKind::Error { message });
@@ -2212,6 +2313,10 @@ impl Core {
             live.compacting = false;
             live.queued.take()
         });
+        if inner.live.get(id).is_some_and(|live| live.moved) {
+            self.restart_moved(&mut inner, id, finished, queued);
+            return;
+        }
         if let Some(prompt) = queued {
             drop(inner);
             self.steer_missed(id, prompt);
@@ -2219,6 +2324,93 @@ impl Core {
         }
         if !still_waiting && inner.live.get(id).is_some_and(|live| live.mcp_stale) {
             inner.stop_for_mcp(id);
+        }
+    }
+
+    /// Starts an agent that moved its own topic again in the new folder, which its process
+    /// can't change to. It carries on by itself when its turn finished, while one interrupted
+    /// or failed waits for the next message, unless one already came in.
+    fn restart_moved(
+        self: &Arc<Self>,
+        inner: &mut Inner,
+        id: &SessionId,
+        finished: bool,
+        queued: Option<Prompt>,
+    ) {
+        if let Some(task) = inner.stop_agent(id) {
+            inner.keep_closing(task);
+        }
+        let (Some(session), Some(folder)) = (
+            inner.state.session(id).cloned(),
+            inner.folder_of(id).cloned(),
+        ) else {
+            return;
+        };
+        let at_root = inner.state.workspaces.iter().any(|w| w.path == folder.path);
+        let title = if at_root {
+            format!("Moved to the repo on {}", folder.branch)
+        } else {
+            format!("Moved to tectr worktree {}", folder.branch)
+        };
+        inner.append(
+            id,
+            SessionEventKind::Notice {
+                severity: NoticeSeverity::Info,
+                title,
+                description: None,
+            },
+        );
+        let carry_on = finished.then(|| Prompt {
+            text: CARRY_ON.to_owned(),
+            images: vec![],
+        });
+        let prompt = match (carry_on, queued) {
+            (Some(carry_on), Some(queued)) => Prompt {
+                text: format!("{}\n\n{}", carry_on.text, queued.text),
+                images: queued.images,
+            },
+            (Some(prompt), None) | (None, Some(prompt)) => prompt,
+            (None, None) => {
+                // Read again, since stopping cancelled what it was waiting on.
+                let status = inner.state.session(id).map(|session| session.status);
+                if matches!(
+                    status,
+                    Some(SessionStatus::Done | SessionStatus::WaitingForYou)
+                ) {
+                    inner.set_status(id, SessionStatus::Stopped);
+                }
+                return;
+            }
+        };
+        let told = inner.store.agent_cwd(id).ok().flatten();
+        let text = match &told {
+            Some(old) if old != &folder.path => moved_note(old, &folder) + &prompt.text,
+            _ => prompt.text,
+        };
+        if let Err(error) = self.spawn_agent(inner, &session, true) {
+            inner.append(
+                id,
+                SessionEventKind::Error {
+                    message: format!("{error:#}"),
+                },
+            );
+            inner.set_status(id, SessionStatus::Failed);
+            return;
+        }
+        let sent = inner.live.get(id).is_some_and(|live| {
+            live.commands
+                .send(SessionCommand::Prompt(Prompt {
+                    text,
+                    images: prompt.images,
+                }))
+                .is_ok()
+        });
+        if !sent {
+            return;
+        }
+        inner.set_status(id, SessionStatus::Working);
+        if let Err(error) = inner.store.set_agent_cwd(id, &folder.path) {
+            tracing::error!(%id, "failed to store the agent's folder: {error:#}");
         }
     }
 
@@ -2365,8 +2557,19 @@ impl Inner {
             .worktree()
     }
 
-    fn check_idle(&self, topic: &Topic, force: bool) -> Result<(), CommandError> {
-        if !force && topic.sessions.iter().any(|s| self.is_running(s)) {
+    /// Fails while an agent of the topic other than `except` is running, unless `force`.
+    fn check_idle(
+        &self,
+        topic: &Topic,
+        force: bool,
+        except: Option<&SessionId>,
+    ) -> Result<(), CommandError> {
+        if !force
+            && topic
+                .sessions
+                .iter()
+                .any(|s| Some(&s.id) != except && self.is_running(s))
+        {
             return Err(CommandError {
                 code: ErrorCode::Busy,
                 message: "an agent in this topic is still running, so this needs confirming"
@@ -2634,6 +2837,38 @@ async fn discard_worktrees(
 
 /// Goes before the first prompt an agent gets in a new folder. Its history is full of paths in
 /// the old one, which it would otherwise go on editing.
+/// The repo's folder name, which its worktrees are grouped under.
+fn repo_folder_name(repo: &Path) -> String {
+    repo.file_name().map_or_else(
+        || "repo".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+/// Moves the uncommitted changes in `from` to `to`, or leaves them in `from` if they don't
+/// apply there.
+async fn carry_changes(from: &Path, to: &Path) -> Result<(), CommandError> {
+    let Some(stash) = git::stash(from).await.map_err(internal)? else {
+        return Ok(());
+    };
+    let Err(error) = git::unstash(to, &stash).await else {
+        return Ok(());
+    };
+    // Nothing changed in `from` since they were stashed, so they go back cleanly.
+    if let Err(back) = git::unstash(from, &stash).await {
+        return Err(internal(back.context(format!(
+            "the uncommitted changes didn't apply on the new branch, nor back, and are kept in stash {stash}"
+        ))));
+    }
+    Err(invalid(format!(
+        "the uncommitted changes don't apply on the new branch, so nothing moved: {error:#}"
+    )))
+}
+
+/// What an agent that moved its own topic is told once it starts again in the new folder.
+const CARRY_ON: &str = "[tectr] You moved this topic yourself and now run in the new folder. \
+     Carry on with what you were asked to do, if anything is left.";
+
 fn moved_note(old: &str, folder: &Worktree) -> String {
     format!(
         "[tectr] This conversation moved to another folder. You now work in {} on branch {}, \
@@ -2732,6 +2967,8 @@ mod tests {
             },
             network: Network::Local,
             client_silence: Duration::from_secs(8),
+            // Never the person's own folder. Left behind in the temp directory.
+            worktrees: tempfile::tempdir().unwrap().keep(),
         }
     }
 
@@ -2981,6 +3218,7 @@ mod tests {
                 workspace_id: workspace.id,
                 name: None,
                 at_root: false,
+                branch: None,
             })
             .await
             .is_ok()
@@ -3098,6 +3336,7 @@ mod tests {
                 workspace_id: workspace.id,
                 name: None,
                 at_root: true,
+                branch: None,
             })
             .await
         else {

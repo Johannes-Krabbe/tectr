@@ -1,7 +1,9 @@
 import { Select } from "@base-ui/react/select";
-import { type AgentChoice, type AgentDraft, AgentForm } from "./AgentForm";
+import { useRef, useState } from "react";
 import { type Device, errorText, request, type Topic } from "./engine";
+import { diffDefaultScope } from "./keybinds";
 import { isOnline } from "./model";
+import { startAgent, type TabChoice, TabKinds } from "./NewTab";
 import { Choice, Picker } from "./ui/Picker";
 
 type Place = "worktree" | "root";
@@ -13,44 +15,48 @@ const PLACE_LABEL: Record<Place, string> = {
 
 const PLACES: Place[] = ["root", "worktree"];
 
-/** The new agent's draft, plus where the topic goes. */
-export interface NewTopicForm extends AgentDraft {
-  at_root?: boolean;
-}
-
 const placeOf = (machineId: string, workspaceId: string) => `${machineId}/${workspaceId}`;
 
-/** Starts a topic anywhere: pick a workspace, say where to work, and type the first prompt.
- * The workspace comes from the view, so whatever opened this screen can preset it. */
+/** Starts a topic anywhere: pick a workspace and where to work, then what its first tab is,
+ * from the same list as a new tab. Choosing makes the topic, so an agent starts with nothing
+ * typed and its slash commands are there for the first message. The workspace comes from the
+ * view, so whatever opened this screen can preset it. */
 export function NewTopic({
   devices,
   machineId,
   workspaceId,
-  form,
-  onForm,
+  atRoot,
+  onAtRoot,
   onWorkspace,
   onSettings,
   onCancel,
   onStarted,
+  onImport,
   onStalled,
 }: {
   devices: Device[];
   machineId: string;
   workspaceId: string;
-  form: NewTopicForm;
-  onForm: (form: NewTopicForm) => void;
+  atRoot: boolean;
+  onAtRoot: (atRoot: boolean) => void;
   onWorkspace: (machineId: string, workspaceId: string) => void;
   onSettings: (machineId: string) => void;
   onCancel: () => void;
-  onStarted: (machineId: string, topicId: string, sessionId: string) => void;
-  /** The topic exists but its agent didn't start, so retrying here would make a second one. */
+  onStarted: (machineId: string, topicId: string, tabId: string) => void;
+  /** The topic exists, and its new tab goes on to choosing a conversation. */
+  onImport: (machineId: string, topicId: string) => void;
+  /** The topic exists but its first tab didn't open, so retrying here would make a second one. */
   onStalled: (machineId: string, topicId: string, reason: string) => void;
 }) {
-  const choose = (change: NewTopicForm) => onForm({ ...form, ...change });
-  const place: Place = (form.at_root ?? true) ? "root" : "worktree";
+  const [picking, setPicking] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  // A ref rather than state, so a second press before the first renders can't make two topics.
+  const busy = useRef(false);
+  const place: Place = atRoot ? "root" : "worktree";
 
   const device = devices.find((d) => d.state?.machine.id === machineId);
   const workspace = device?.state?.workspaces.find((w) => w.id === workspaceId);
+  const online = device !== undefined && isOnline(device);
   const choices = devices.flatMap((d) =>
     (d.state?.workspaces ?? []).map((w) => ({
       value: placeOf(d.state!.machine.id, w.id),
@@ -59,34 +65,71 @@ export function NewTopic({
     })),
   );
 
-  const start = async (choice: AgentChoice) => {
-    const created = await request(machineId, {
-      command: "create_topic",
-      workspace_id: workspaceId,
-      name: null,
-      at_root: place === "root",
-    });
-    if (created.output !== "topic") throw new Error("The daemon didn't create a topic");
-    const topic: Topic = created.topic;
+  const control = (name: string) => ({
+    open: picking === name,
+    onOpenChange: (open: boolean) => setPicking(open ? name : null),
+  });
+
+  /** Opens the chosen kind in the new topic and answers with its tab, or null for importing,
+   * which stays the topic's new tab. */
+  const openIn = async (topicId: string, choice: TabChoice): Promise<string | null> => {
+    switch (choice.kind) {
+      case "agent":
+        if (!choice.provider) throw new Error("This device has no agent to start");
+        return startAgent(machineId, topicId, choice.provider);
+      case "terminal": {
+        const output = await request(machineId, {
+          command: "open_terminal",
+          topic_id: topicId,
+          cols: 80,
+          rows: 24,
+        });
+        if (output.output !== "terminal") throw new Error("The daemon didn't open a terminal");
+        return output.terminal.id;
+      }
+      case "diff": {
+        const output = await request(machineId, {
+          command: "open_diff",
+          topic_id: topicId,
+          scope: { kind: diffDefaultScope() },
+        });
+        if (output.output !== "diff") throw new Error("The daemon didn't open a diff");
+        return output.diff.id;
+      }
+      case "import":
+        return null;
+    }
+  };
+
+  const choose = async (choice: TabChoice) => {
+    if (busy.current || !online || !workspace) return;
+    // Without an agent to start, there's nothing to make a topic for yet.
+    if (choice.kind === "agent" && !choice.provider) {
+      onSettings(machineId);
+      return;
+    }
+    busy.current = true;
+    setError(null);
     try {
-      const started = await request(machineId, {
-        command: "start_session",
-        topic_id: topic.id,
-        agent: choice.agent,
-        mode: choice.mode,
-        model: choice.model,
-        effort: choice.effort,
+      const created = await request(machineId, {
+        command: "create_topic",
+        workspace_id: workspaceId,
+        name: null,
+        at_root: atRoot,
       });
-      if (started.output !== "session") throw new Error("The daemon didn't start an agent");
-      await request(machineId, {
-        command: "send_prompt",
-        session_id: started.session.id,
-        text: choice.text,
-        images: choice.images,
-      });
-      onStarted(machineId, topic.id, started.session.id);
+      if (created.output !== "topic") throw new Error("The daemon didn't create a topic");
+      const topic: Topic = created.topic;
+      try {
+        const tabId = await openIn(topic.id, choice);
+        // The screen stays until the topic arrives, and stays busy so it can't make another.
+        if (tabId === null) onImport(machineId, topic.id);
+        else onStarted(machineId, topic.id, tabId);
+      } catch (reason) {
+        onStalled(machineId, topic.id, errorText(reason));
+      }
     } catch (reason) {
-      onStalled(machineId, topic.id, errorText(reason));
+      busy.current = false;
+      setError(errorText(reason));
     }
   };
 
@@ -95,16 +138,8 @@ export function NewTopic({
       <header className="head">
         <div className="crumb">New topic</div>
       </header>
-      <AgentForm
-        device={device}
-        draft={form}
-        onDraft={choose}
-        ready={workspace !== undefined}
-        autoFocus
-        onStart={start}
-        onCancel={onCancel}
-        onSettings={onSettings}
-        selects={(control) => (
+      <div className="pane create">
+        <div className="new-topic">
           <div className="create-selects">
             <Picker
               {...control("workspace")}
@@ -148,7 +183,7 @@ export function NewTopic({
               label="Where to work"
               className="button"
               value={place}
-              onChange={(value) => choose({ at_root: value === "root" })}
+              onChange={(value) => onAtRoot(value === "root")}
               trigger={<span>{PLACE_LABEL[place]}</span>}
             >
               {PLACES.map((option) => (
@@ -156,8 +191,19 @@ export function NewTopic({
               ))}
             </Picker>
           </div>
-        )}
-      />
+          <TabKinds
+            providers={device?.state?.providers ?? []}
+            disabled={!online || workspace === undefined}
+            autoFocus
+            onChoose={(choice) => void choose(choice)}
+            onCancel={onCancel}
+          />
+          {device?.state && !online && (
+            <p className="error">{device.state.machine.name} is offline</p>
+          )}
+          {error && <p className="error">{error}</p>}
+        </div>
+      </div>
     </>
   );
 }

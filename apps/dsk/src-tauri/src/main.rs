@@ -580,8 +580,8 @@ fn tried_theme(manager: &impl Manager<tauri::Wry>) -> Option<String> {
         .clone()
 }
 
-/// The native title bar is transparent, so it shows the window's own color, which is the
-/// `surface.base` of the theme in use. Runs on the main thread, where AppKit has to be used.
+/// The window shows wherever the webview doesn't, as around a resize, so it gets the
+/// `surface.base` of the theme in use, and so does the bar macOS shows in full screen. Runs on the main thread, where AppKit has to be used.
 fn paint_window(window: &Window) {
     let Some(store) = window.try_state::<SharedSettings>() else {
         return;
@@ -600,12 +600,17 @@ fn paint_window(window: &Window) {
     };
     let color = Color(red, green, blue, 0xff);
     let _ = window.set_background_color(Some(color));
+    // Windowed, the bar's view lies over the top of the content, so it has to stay clear.
+    // Only the bar macOS slides down in full screen gets the color.
     #[cfg(target_os = "macos")]
-    color_title_bar(window, color);
+    color_title_bar(
+        window,
+        if window.is_fullscreen().unwrap_or(false) { color } else { Color(0, 0, 0, 0) },
+    );
 }
 
 /// Applies the appearance to what the webview can't draw: the window behind it, and whether
-/// macOS draws the title bar's text and buttons for dark or for light.
+/// macOS draws the traffic lights for dark or for light.
 fn repaint_windows(app: &AppHandle) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {

@@ -691,6 +691,9 @@ export type Command =
   | { command: "import_conversation"; topic_id: string; agent: string; id: string }
   /** `after_seq` is the answer's `turn_ended`. Answered with `session`. */
   | { command: "fork_session"; session_id: string; after_seq?: number }
+  /** Replaces the tab, going back to just before the message at `prompt_seq`. Answered with
+   * `session`. */
+  | { command: "redo_prompt"; session_id: string; prompt_seq: number; edit?: boolean }
   | { command: "start_pairing" }
   /** Answered with `paired`. */
   | { command: "confirm_pairing"; digits: string }
@@ -822,10 +825,12 @@ export function useDevices(): Device[] {
   return devices;
 }
 
-/** One session's history, kept current. Remount for another session. */
-export function useSessionEvents(session: SessionRef): SessionEvent[] {
+/** One session's history, kept current, and whether it's been read yet, which tells a session
+ * with no history from one still loading. Remount for another session. */
+export function useSessionEvents(session: SessionRef): { events: SessionEvent[]; loaded: boolean } {
   const { machine_id, session_id } = session;
   const [events, setEvents] = useState<SessionEvent[]>([]);
+  const [loaded, setLoaded] = useState(false);
   useEffect(() => {
     const session = { machine_id, session_id };
     let active = true;
@@ -842,11 +847,12 @@ export function useSessionEvents(session: SessionRef): SessionEvent[] {
     void stop.then(async () => {
       await invoke("open_session", { session });
       await read();
+      if (active) setLoaded(true);
     });
     return () => {
       active = false;
       void stop.then((unlisten) => unlisten());
     };
   }, [machine_id, session_id]);
-  return events;
+  return { events, loaded };
 }

@@ -72,8 +72,8 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         id: "new_topic",
-        title: "Starting an agent",
-        about: "On the new topic screen, and in a new tab once you've chosen an agent.",
+        title: "New topic",
+        about: "On the new topic screen. Its list of what to open follows the new tab keys.",
     },
     Group {
         id: "sheet",
@@ -385,8 +385,6 @@ pub const ACTIONS: &[Action] = &[
     once("diff.commit", "Commit what's staged", &["c"]),
     once("commit.send", "Commit", &["mod+enter"]),
     follows("commit.cancel", "Close the commit box", "nav.back"),
-    once("new_topic.start", "Start", &["enter"]),
-    once("new_topic.newline", "New line", &["shift+enter"]),
     follows("new_topic.cancel", "Cancel", "nav.back"),
     follows("sheet.submit", "Submit", "nav.confirm"),
     follows("sheet.cancel", "Cancel", "nav.back"),
@@ -447,7 +445,11 @@ const SHARED_WITH_GLOBAL: &[&str] = &[
 ];
 // The new workspace step is only checked against itself: its Tab is the path step's Complete,
 // and the two steps are never on screen together.
-const SHARED: &[(&str, &str)] = &[("pane", "permission"), ("sheet", "mcp_form")];
+const SHARED: &[(&str, &str)] = &[
+    ("pane", "permission"),
+    ("sheet", "mcp_form"),
+    ("new_topic", "new_tab"),
+];
 
 /// macOS handles these through the app menu before the webview sees them.
 const MACOS_MENU_KEYS: &[&str] = &[
@@ -492,7 +494,6 @@ const SEQUENCE_TIMEOUT_KEY: &str = "sequence_timeout_ms";
 /// The groups whose actions run while typing, as long as the keys don't type anything.
 const TEXT_GROUPS: &[&str] = &[
     "composer",
-    "new_topic",
     "sheet",
     "picker",
     "mcp_form",

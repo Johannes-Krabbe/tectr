@@ -59,6 +59,8 @@ const appearance = (mode: string, overrides: AppearanceField[] = []): Appearance
     number("appearance.layout.corners", 100, 0, 300, 25, "%"),
     number("appearance.layout.sidebar_width", 256, 160, 560, 8, "px"),
     number("appearance.layout.content_width", 800, 480, 2400, 40, "px"),
+    number("appearance.layout.gradient", 50, 0, 100, 10, "%"),
+    number("appearance.layout.grain", 50, 0, 100, 10, "%"),
   ];
   return {
     pages: [],
@@ -122,7 +124,18 @@ test("sizes and layout become CSS values", () => {
   assert.equal(variables["--density"], "0.85");
   assert.equal(variables["--corners"], "1");
   assert.equal(variables["--layout-sidebar-width"], "256px");
+  assert.equal(variables["--grain"], "0.5");
+  assert.equal(variables["--gradient-lift"], "50%");
+  assert.equal(variables["--gradient-tint"], "6%");
+  assert.equal(variables["--gradient-shade"], "0%");
   assert.equal(variables["--font-code-ligatures"], "none");
+});
+
+test("light themes stretch the gradient, since their surfaces sit close together", () => {
+  const variables = cssVariables(appearance("light", []), "light");
+  assert.equal(variables["--gradient-lift"], "100%");
+  assert.equal(variables["--gradient-tint"], "6%");
+  assert.equal(variables["--gradient-shade"], "6%");
 });
 
 test("a font goes in front of the bundled ones, and CSS's own names stay unquoted", () => {

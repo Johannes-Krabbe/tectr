@@ -76,7 +76,9 @@
   },
   "shadow": {
     "$type": "shadow",
+    "panel": { "$value": { "color": "#00000059", "offsetX": 0, "offsetY": 2, "blur": 10, "spread": 0 } },
     "popover": { "$value": { "color": "#00000080", "offsetX": 0, "offsetY": 8, "blur": 24, "spread": 0 } },
-    "sheet": { "$value": { "color": "#00000099", "offsetX": 0, "offsetY": 16, "blur": 48, "spread": 0 } }
+    "sheet": { "$value": { "color": "#00000099", "offsetX": 0, "offsetY": 16, "blur": 48, "spread": 0 } },
+    "raised": { "$value": { "color": "#00000080", "offsetX": 0, "offsetY": 0, "blur": 24, "spread": 0 } }
   }
 }

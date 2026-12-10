@@ -137,6 +137,7 @@ async fn add_topic(engine: &Engine, machine: &MachineId, repo: &Path) -> Topic {
         workspace_id: workspace.id,
         name: Some("My topic!".to_owned()),
         at_root: false,
+        branch: None,
     };
     match engine.request(machine, command).await.unwrap() {
         CommandOutput::Topic { topic, .. } => topic,
@@ -471,6 +472,7 @@ async fn an_unnamed_topic_numbers_itself_and_can_work_at_the_repo_root() {
             workspace_id: workspace.id.clone(),
             name: None,
             at_root,
+            branch: None,
         };
         match engine.request(&machine, command).await.unwrap() {
             CommandOutput::Topic { topic, .. } => topic,
@@ -1906,6 +1908,7 @@ async fn add_unnamed_topic(engine: &Engine, machine: &MachineId, repo: &Path) ->
         workspace_id: workspace.id,
         name: None,
         at_root: false,
+        branch: None,
     };
     match engine.request(machine, command).await.unwrap() {
         CommandOutput::Topic { topic, .. } => topic,
@@ -2046,6 +2049,15 @@ fn move_topic(topic: &Topic, to: MoveTarget, force: bool) -> Command {
         topic_id: topic.id.clone(),
         to,
         force,
+        by_session: None,
+    }
+}
+
+fn new_worktree(branch: Option<&str>, latest: bool, carry: bool) -> MoveTarget {
+    MoveTarget::NewWorktree {
+        branch: branch.map(str::to_owned),
+        latest,
+        carry,
     }
 }
 
@@ -2083,6 +2095,7 @@ async fn add_root_topic(engine: &Engine, machine: &MachineId, repo: &Path) -> To
         workspace_id: workspace.id,
         name: None,
         at_root: true,
+        branch: None,
     };
     match engine.request(machine, command).await.unwrap() {
         CommandOutput::Topic { topic, .. } => topic,
@@ -2276,7 +2289,10 @@ async fn moving_a_topic_takes_its_tabs_along_and_tells_each_agent_once() {
 
     // A new worktree starts from the commit the topic was on.
     engine
-        .request(&machine, move_topic(&topic, MoveTarget::NewWorktree, false))
+        .request(
+            &machine,
+            move_topic(&topic, new_worktree(None, false, false), false),
+        )
         .await
         .unwrap();
     let moved = state_of(&engine).topic(&topic.id).cloned().unwrap();
@@ -2350,6 +2366,228 @@ async fn moving_a_topic_takes_its_tabs_along_and_tells_each_agent_once() {
     let left = branches(&fixture.repo);
     assert!(!left.contains(&folder.branch), "{left}");
     assert!(left.contains("part-2"), "{left}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_moves_its_own_topic_with_its_changes_and_carries_on_there() {
+    let fixture = Fixture::new();
+    let daemon = fixture.daemon("d").await;
+    let machine = daemon.machine_id().clone();
+    let engine = connect(&daemon).await;
+    let topic = add_root_topic(&engine, &machine, &fixture.repo).await;
+    let session = start_session(&engine, &machine, &topic, PermissionMode::Yolo, None).await;
+    let other = start_session(&engine, &machine, &topic, PermissionMode::Yolo, None).await;
+    wait_for_status(&engine, &session, SessionStatus::Ready).await;
+    wait_for_status(&engine, &other, SessionStatus::Ready).await;
+    std::fs::write(fixture.repo.join("tracked.txt"), "v1").unwrap();
+    run_git(&fixture.repo, &["add", "tracked.txt"]);
+    commit(&fixture.repo, "tracked");
+    std::fs::write(fixture.repo.join("tracked.txt"), "v2").unwrap();
+    std::fs::write(fixture.repo.join("plan.md"), "the plan").unwrap();
+
+    prompt(&engine, &session, "wait").await.unwrap();
+    wait_for_status(&engine, &session, SessionStatus::Working).await;
+    let move_itself = Command::MoveTopic {
+        topic_id: topic.id.clone(),
+        to: new_worktree(Some("feat/plan"), false, true),
+        force: false,
+        by_session: Some(session.session_id.clone()),
+    };
+
+    // Another agent at work holds it up, and nothing moves.
+    prompt(&engine, &other, "hang").await.unwrap();
+    wait_for_status(&engine, &other, SessionStatus::Working).await;
+    let error = engine
+        .request(&machine, move_itself.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, EngineError::Command(e) if e.code == ErrorCode::Busy));
+    assert!(fixture.repo.join("plan.md").exists());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    engine
+        .request(
+            &machine,
+            Command::CancelTurn {
+                session_id: other.session_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    wait_for_status(&engine, &other, SessionStatus::Done).await;
+
+    let output = engine.request(&machine, move_itself).await.unwrap();
+    let CommandOutput::Moved { worktree } = output else {
+        panic!("unexpected output {output:?}");
+    };
+    assert_eq!(worktree.branch, "feat/plan");
+    let folder = Path::new(&worktree.path);
+    // Grouped by repo, with a folder named after the branch.
+    assert!(
+        folder.ends_with("worktrees/my repo/feat-plan"),
+        "{}",
+        worktree.path
+    );
+    assert_eq!(
+        std::fs::read_to_string(folder.join("tracked.txt")).unwrap(),
+        "v2"
+    );
+    assert!(folder.join("plan.md").exists());
+    assert_eq!(
+        std::fs::read_to_string(fixture.repo.join("tracked.txt")).unwrap(),
+        "v1"
+    );
+    assert!(!fixture.repo.join("plan.md").exists());
+    assert_eq!(run_git(&fixture.repo, &["stash", "list"]), "");
+    // The agent that asked is still in its turn, to hear the answer.
+    assert_eq!(status(&engine, &session), Some(SessionStatus::Working));
+
+    // Once its turn ends, it starts again in the new folder and carries on by itself.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    prompt(&engine, &session, "go").await.unwrap();
+    let carried_on = wait_for_said(&engine, &session, "unknown script").await;
+    assert!(
+        carried_on.contains("You moved this topic yourself"),
+        "{carried_on}"
+    );
+    wait_for_status(&engine, &session, SessionStatus::Done).await;
+    let said = agent_text(&engine, &session);
+    assert_eq!(said[0], "steered: go");
+    assert!(
+        said[1].starts_with("[tectr] This conversation moved") && said[1].contains(&worktree.path),
+        "{said:?}"
+    );
+    assert!(
+        events_of(&engine, &session).iter().any(|event| matches!(
+            &event.kind,
+            SessionEventKind::Notice { title, .. } if title == "Moved to tectr worktree feat/plan"
+        )),
+        "the move shows in the conversation"
+    );
+    prompt(&engine, &session, "whoami").await.unwrap();
+    wait_for_status(&engine, &session, SessionStatus::Done).await;
+    let report = wait_for_said(&engine, &session, "pid=").await;
+    assert!(report.contains("resumed=true"), "{report}");
+    assert!(
+        report.contains(&format!("cwd={}", worktree.path)),
+        "{report}"
+    );
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn moving_to_the_latest_origin_starts_from_its_default_branch() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.repo.join("notes.txt"), "a").unwrap();
+    run_git(&fixture.repo, &["add", "notes.txt"]);
+    commit(&fixture.repo, "pushed");
+    let pushed = run_git(&fixture.repo, &["rev-parse", "HEAD"]);
+    let origin = fixture.root.join("origin.git");
+    run_git(
+        &fixture.root,
+        &["clone", "-q", "--bare", "my repo", "origin.git"],
+    );
+    run_git(
+        &fixture.repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    std::fs::write(fixture.repo.join("notes.txt"), "b").unwrap();
+    commit_all(&fixture.repo, "local only");
+    let daemon = fixture.daemon("d").await;
+    let machine = daemon.machine_id().clone();
+    let engine = connect(&daemon).await;
+    let topic = add_root_topic(&engine, &machine, &fixture.repo).await;
+
+    let output = engine
+        .request(
+            &machine,
+            move_topic(&topic, new_worktree(Some("fresh"), true, false), false),
+        )
+        .await
+        .unwrap();
+    let CommandOutput::Moved { worktree } = output else {
+        panic!("unexpected output {output:?}");
+    };
+    assert_eq!(worktree.branch, "fresh");
+    assert_eq!(
+        run_git(Path::new(&worktree.path), &["rev-parse", "HEAD"]),
+        pushed
+    );
+
+    // Changes that don't apply on origin stay where they were, and nothing is made.
+    engine
+        .request(&machine, move_topic(&topic, MoveTarget::Root, false))
+        .await
+        .unwrap();
+    std::fs::write(fixture.repo.join("notes.txt"), "c").unwrap();
+    let error = engine
+        .request(
+            &machine,
+            move_topic(&topic, new_worktree(Some("clash"), true, true), false),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, EngineError::Command(e) if e.message.contains("don't apply")),
+        "{error:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.repo.join("notes.txt")).unwrap(),
+        "c"
+    );
+    assert_eq!(run_git(&fixture.repo, &["stash", "list"]), "");
+    assert!(!branches(&fixture.repo).contains("clash"));
+    let after = state_of(&engine).topic(&topic.id).cloned().unwrap();
+    assert_eq!(after.worktrees.len(), 2);
+
+    // A branch that's taken isn't made again.
+    let error = engine
+        .request(
+            &machine,
+            move_topic(&topic, new_worktree(Some("fresh"), false, false), false),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, EngineError::Command(e) if e.message.contains("already exists")),
+        "{error:?}"
+    );
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_topic_can_name_its_branch() {
+    let fixture = Fixture::new();
+    let daemon = fixture.daemon("d").await;
+    let machine = daemon.machine_id().clone();
+    let engine = connect(&daemon).await;
+    let workspace = add_workspace(&engine, &machine, &fixture.repo).await;
+    let create = |at_root| Command::CreateTopic {
+        workspace_id: workspace.id.clone(),
+        name: Some("Login".to_owned()),
+        at_root,
+        branch: Some("feat/login".to_owned()),
+    };
+
+    let output = engine.request(&machine, create(false)).await.unwrap();
+    let CommandOutput::Topic { topic, .. } = output else {
+        panic!("unexpected output {output:?}");
+    };
+    assert_eq!(topic.worktrees[0].branch, "feat/login");
+    assert_eq!(
+        run_git(
+            Path::new(&topic.worktrees[0].path),
+            &["branch", "--show-current"]
+        ),
+        "feat/login"
+    );
+    // The repo's own folder keeps the branch it has.
+    assert!(engine.request(&machine, create(true)).await.is_err());
+    daemon.shutdown().await;
+}
+
+fn commit_all(dir: &Path, message: &str) {
+    run_git(dir, &["add", "-A"]);
+    commit(dir, message);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3917,6 +4155,180 @@ async fn only_an_answer_of_an_agent_that_can_copy_sessions_can_be_branched() {
         fork(&engine, &source, Some(1)).await,
         "isn't the end of an answer",
     );
+    daemon.shutdown().await;
+}
+
+async fn redo(
+    engine: &Engine,
+    session: &SessionRef,
+    prompt_seq: u64,
+    edit: bool,
+) -> Result<SessionRef, EngineError> {
+    let command = Command::RedoPrompt {
+        session_id: session.session_id.clone(),
+        prompt_seq,
+        edit,
+    };
+    match engine.request(&session.machine_id, command).await? {
+        CommandOutput::Session { session: new, .. } => Ok(SessionRef {
+            machine_id: session.machine_id.clone(),
+            session_id: new.id,
+        }),
+        other => panic!("unexpected output {other:?}"),
+    }
+}
+
+/// Each of your messages' `seq`.
+fn prompt_seqs(engine: &Engine, session: &SessionRef) -> Vec<u64> {
+    engine
+        .events_after(session, 0)
+        .into_iter()
+        .filter(|event| matches!(event.kind, SessionEventKind::UserPrompt { .. }))
+        .map(|event| event.seq)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn redoing_a_message_replaces_the_tab_and_sends_it_again() {
+    let fixture = Fixture::new();
+    let daemon = fixture.daemon("d").await;
+    let engine = connect(&daemon).await;
+    let machine = daemon.machine_id().clone();
+    add_provider(&engine, &machine, "fake").await;
+    let (topic, source) =
+        start_ready_session(&engine, &machine, &fixture.repo, PermissionMode::Auto).await;
+    for text in ["echo one", "echo two"] {
+        prompt(&engine, &source, text).await.unwrap();
+        wait_for_status(&engine, &source, SessionStatus::Done).await;
+    }
+    let ends = answer_ends(&engine, &source);
+    let original = session_state(&engine, &source);
+
+    let sent = prompt_seqs(&engine, &source);
+    let redone = redo(&engine, &source, sent[1], false).await.unwrap();
+    let tabs: Vec<Session> = state_of(&engine).topic(&topic.id).unwrap().sessions.clone();
+    assert_eq!(
+        tabs.iter().map(|s| &s.id).collect::<Vec<_>>(),
+        [&redone.session_id]
+    );
+    assert_eq!(tabs[0].title, original.title);
+    assert_eq!(tabs[0].opened_at_ms, original.opened_at_ms + 1);
+
+    engine.open_session(&redone);
+    wait_for_status(&engine, &redone, SessionStatus::Done).await;
+    assert_eq!(prompts(&engine, &redone), ["echo one", "echo two"]);
+    assert_eq!(agent_text(&engine, &redone).last().unwrap(), "two");
+    assert_gapless(&engine, &redone);
+    let report = agent_report(&engine, &redone).await;
+    let forked = format!("fake-session@{}", ends[0].1.as_deref().unwrap());
+    assert_eq!(word_after(&report, "forked="), forked);
+
+    // Editing leaves the message to change instead, in a tab that hasn't sent it.
+    let sent = prompt_seqs(&engine, &redone);
+    let edited = redo(&engine, &redone, sent[1], true).await.unwrap();
+    assert_eq!(
+        state_of(&engine).drafts.get(&edited.session_id).unwrap(),
+        "echo two"
+    );
+    engine.open_session(&edited);
+    wait_for_status(&engine, &edited, SessionStatus::Ready).await;
+    assert_eq!(prompts(&engine, &edited), ["echo one"]);
+    assert!(state_of(&engine).session(&redone.session_id).is_none());
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn redoing_the_first_message_starts_over_even_without_branching() {
+    let fixture = Fixture::new();
+    let mut config = fixture.config("d", 0);
+    config.agents.insert(
+        "plain".to_owned(),
+        AgentLauncher::Command {
+            program: env!("CARGO_BIN_EXE_fake-agent").into(),
+            args: vec!["--no-fork".to_owned()],
+        },
+    );
+    let daemon = Daemon::start(config).await.unwrap();
+    let engine = connect(&daemon).await;
+    let machine = daemon.machine_id().clone();
+    assert!(!add_provider(&engine, &machine, "plain").await.can_fork);
+    let topic = add_topic(&engine, &machine, &fixture.repo).await;
+    let plain = start_agent(
+        &engine,
+        &machine,
+        &topic.id,
+        "plain",
+        PermissionMode::Auto,
+        None,
+    )
+    .await
+    .unwrap();
+    let plain = SessionRef {
+        machine_id: machine.clone(),
+        session_id: plain.id,
+    };
+    engine.open_session(&plain);
+    for text in ["echo one", "echo two"] {
+        prompt(&engine, &plain, text).await.unwrap();
+        wait_for_status(&engine, &plain, SessionStatus::Done).await;
+    }
+    let sent = prompt_seqs(&engine, &plain);
+    match redo(&engine, &plain, sent[1], false).await {
+        Err(EngineError::Command(e)) => {
+            assert!(e.message.contains("can't branch"), "{}", e.message)
+        }
+        other => panic!("unexpected result {other:?}"),
+    }
+    assert!(state_of(&engine).session(&plain.session_id).is_some());
+
+    let redone = redo(&engine, &plain, sent[0], false).await.unwrap();
+    assert_eq!(session_state(&engine, &redone).agent, "plain");
+    engine.open_session(&redone);
+    wait_for_status(&engine, &redone, SessionStatus::Done).await;
+    assert_eq!(prompts(&engine, &redone), ["echo one"]);
+    assert_eq!(agent_text(&engine, &redone), ["one"]);
+    assert!(state_of(&engine).session(&plain.session_id).is_none());
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_steered_an_answer_cant_be_redone() {
+    let fixture = Fixture::new();
+    let daemon = fixture.daemon("d").await;
+    let engine = connect(&daemon).await;
+    let machine = daemon.machine_id().clone();
+    add_provider(&engine, &machine, "fake").await;
+    let (_, session) =
+        start_ready_session(&engine, &machine, &fixture.repo, PermissionMode::Auto).await;
+    prompt(&engine, &session, "wait").await.unwrap();
+    wait_for_status(&engine, &session, SessionStatus::Working).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    prompt(&engine, &session, "more please").await.unwrap();
+    wait_for_status(&engine, &session, SessionStatus::Done).await;
+
+    let sent = prompt_seqs(&engine, &session);
+    match redo(&engine, &session, sent[1], false).await {
+        Err(EngineError::Command(e)) => {
+            assert!(
+                e.message.contains("while the agent was answering"),
+                "{}",
+                e.message
+            )
+        }
+        other => panic!("unexpected result {other:?}"),
+    }
+    let ends = answer_ends(&engine, &session);
+    match redo(&engine, &session, ends[0].0, false).await {
+        Err(EngineError::Command(e)) => {
+            assert!(
+                e.message.contains("isn't one of your messages"),
+                "{}",
+                e.message
+            )
+        }
+        other => panic!("unexpected result {other:?}"),
+    }
+    assert!(state_of(&engine).session(&session.session_id).is_some());
     daemon.shutdown().await;
 }
 

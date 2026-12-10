@@ -14,7 +14,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use engine::{ClientStore, Connection, Device, Engine, Remote};
 use protocol::{
     Approval, ArchiveRisk, ArchivedTopic, ClosedWorkspace, Command, CommandOutput, Conversation,
-    MachineId, MoveTarget, PermissionMode, SessionEvent, SessionEventKind, SessionRef,
+    MachineId, MoveTarget, PermissionMode, SessionEvent, SessionEventKind, SessionId, SessionRef,
     SessionStatus, ToolCallPatch, TopicId, WorkspaceId,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -110,7 +110,13 @@ enum Cmd {
         force: bool,
     },
     /// Create a topic with a fresh branch and worktree.
-    NewTopic { workspace: String, name: String },
+    NewTopic {
+        workspace: String,
+        name: String,
+        /// The branch to make, instead of one named after the topic.
+        #[arg(long)]
+        branch: Option<String>,
+    },
     /// Choose a topic's name.
     RenameTopic { topic: String, name: String },
     /// Stop a topic's agents, take it out of the app and remove its worktrees and the branches
@@ -128,11 +134,26 @@ enum Cmd {
     RestoreTopic { topic: String },
     /// Move every tab of a topic to another folder: `new` for a fresh worktree from where the
     /// topic is now, `root` for the repo itself, or a worktree the topic was in, by branch or ID
-    /// prefix.
+    /// prefix. An agent moving its own topic keeps its turn, and once that ends it starts again
+    /// in the new folder and carries on.
     MoveTopic {
-        topic: String,
+        /// `new`, `root`, or a worktree the topic was in, by branch or ID prefix.
         to: String,
-        /// Move it even if an agent is still running, which stops it.
+        /// The topic, by name or ID prefix. Inside a tectr agent, its own topic.
+        #[arg(long, env = "TECTR_TOPIC")]
+        topic: String,
+        /// With `new`: the branch to make, instead of one named after the topic.
+        #[arg(long)]
+        branch: Option<String>,
+        /// With `new`: start from origin's default branch, fetched first, instead of where the
+        /// topic is now.
+        #[arg(long)]
+        latest: bool,
+        /// With `new`: take the uncommitted changes along, untracked files included, leaving
+        /// the old folder clean.
+        #[arg(long)]
+        carry: bool,
+        /// Move it even if another agent is still running, which stops it.
         #[arg(long)]
         force: bool,
     },
@@ -375,7 +396,11 @@ async fn main() -> Result<()> {
                 bail!("removing would lose this. Pass --force to remove anyway");
             }
         }
-        Cmd::NewTopic { workspace, name } => {
+        Cmd::NewTopic {
+            workspace,
+            name,
+            branch,
+        } => {
             let (machine, workspace_id) = resolve(
                 &engine,
                 &workspace,
@@ -389,6 +414,7 @@ async fn main() -> Result<()> {
                         workspace_id,
                         name: Some(name),
                         at_root: false,
+                        branch,
                     },
                 )
                 .await?;
@@ -440,20 +466,35 @@ async fn main() -> Result<()> {
                 )
                 .await?;
         }
-        Cmd::MoveTopic { topic, to, force } => {
+        Cmd::MoveTopic {
+            to,
+            topic,
+            branch,
+            latest,
+            carry,
+            force,
+        } => {
             let (machine, topic_id) = resolve_topic(&engine, &topic)?;
+            let current = engine
+                .devices()
+                .iter()
+                .filter_map(|device| device.state.as_ref())
+                .find_map(|state| state.topic(&topic_id))
+                .cloned();
+            if to != "new" && (branch.is_some() || latest || carry) {
+                bail!("--branch, --latest and --carry only go with new");
+            }
             let to = match to.as_str() {
-                "new" => MoveTarget::NewWorktree,
+                "new" => MoveTarget::NewWorktree {
+                    branch,
+                    latest,
+                    carry,
+                },
                 "root" => MoveTarget::Root,
                 wanted => {
-                    let worktrees: Vec<_> = engine
-                        .devices()
+                    let worktrees: Vec<_> = current
                         .iter()
-                        .filter_map(|device| device.state.as_ref())
-                        .find_map(|state| state.topic(&topic_id))
-                        .map(|topic| topic.worktrees.clone())
-                        .unwrap_or_default()
-                        .into_iter()
+                        .flat_map(|topic| &topic.worktrees)
                         .filter(|w| w.branch == wanted || w.id.0.starts_with(wanted))
                         .collect();
                     match worktrees.as_slice() {
@@ -465,16 +506,36 @@ async fn main() -> Result<()> {
                     }
                 }
             };
-            engine
+            // An agent running this is moving itself when it's in the topic.
+            let by_session = std::env::var("TECTR_SESSION")
+                .ok()
+                .map(SessionId)
+                .filter(|id| {
+                    current
+                        .as_ref()
+                        .is_some_and(|topic| topic.sessions.iter().any(|s| &s.id == id))
+                });
+            let itself = by_session.is_some();
+            let output = engine
                 .request(
                     &machine,
                     Command::MoveTopic {
                         topic_id,
                         to,
                         force,
+                        by_session,
                     },
                 )
                 .await?;
+            if let CommandOutput::Moved { worktree } = output {
+                println!("moved to {} {}", worktree.branch, worktree.path);
+                if itself {
+                    println!(
+                        "End your turn now. tectr then starts you again in the new folder, \
+                         where you carry on"
+                    );
+                }
+            }
         }
         Cmd::NewSession {
             topic,

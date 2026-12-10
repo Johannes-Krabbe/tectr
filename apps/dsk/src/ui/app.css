@@ -53,6 +53,22 @@ button:disabled {
   height: 100vh;
 }
 
+/* Film grain over the background gradient, so it shows behind the sidebar and in the gaps
+   around the panel, which covers it. The noise is a mask over the text color rather than an image with
+   its own colors, so it reads on every theme: light specks on dark ones, dark on light.
+   The mask is static, so the web view rasterizes it once. */
+.app::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: var(--color-text-primary);
+  opacity: calc(var(--grain) * var(--grain-max));
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='1.1' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 2 0 0 0 -0.5'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E")
+    0 0 / 240px 240px repeat;
+}
+
 .kbd {
   display: inline-flex;
   align-items: center;
@@ -136,7 +152,8 @@ button:disabled {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  padding: var(--space-sm);
+  /* Room for the traffic lights, which sit over the top of the sidebar. */
+  padding: var(--layout-titlebar-height) var(--space-sm) var(--space-sm);
   user-select: none;
   -webkit-user-select: none;
 }
@@ -211,6 +228,18 @@ button.row:hover { background: var(--color-surface-raised); }
 .row.topic.read .name,
 .row.topic.stale .name { color: var(--color-text-tertiary); }
 .row.empty { padding-left: var(--space-xl); color: var(--color-text-tertiary); font: var(--text-meta); }
+
+/* The theme's fills are opaque and would sit on the gradient as gray patches, so the sidebars
+   shade with the text color instead, which reads on any tint. */
+:is(.side, .settings-side) {
+  --side-hover: color-mix(in oklab, var(--color-text-primary) 6%, transparent);
+  --side-current: color-mix(in oklab, var(--color-text-primary) 10%, transparent);
+}
+:is(.side, .settings-side) :is(button.row:hover, .row.workspace:hover:not(.current), .row.clone:hover):not(:focus-visible),
+:is(.side, .settings-side) :is(.add, .gear, .icon-button):is(:hover:not(:disabled), [data-popup-open]) {
+  background: var(--side-hover);
+}
+:is(.side, .settings-side) .row.current { background: var(--side-current); }
 
 /* The list has the keyboard. */
 .side .row:focus-visible,
@@ -288,6 +317,12 @@ button.row:hover { background: var(--color-surface-raised); }
   background: var(--color-surface-panel);
   border: 1px solid var(--color-line-subtle);
   border-radius: var(--radius-lg);
+  /* Lifts the panel off the background gradient around it. The soft layer needs room to fade,
+     which the sidebar gives it, but the gaps at the window's edges are narrower than its blur,
+     so a tight layer in the same color keeps an edge there too. */
+  box-shadow:
+    0 1px 3px var(--color-shadow-panel),
+    var(--shadow-panel);
 }
 
 .head {
@@ -411,6 +446,7 @@ button.row:hover { background: var(--color-surface-raised); }
 .tabs .add { align-self: center; }
 
 .pane {
+  position: relative;
   flex: 1;
   min-width: 0;
   min-height: 0;
@@ -449,6 +485,15 @@ button.row:hover { background: var(--color-surface-raised); }
 
 /* It takes focus so arrow keys scroll it. */
 .log:focus-visible { outline: 0; }
+
+/* An agent with nothing said yet: the empty transcript above and this below hold the message
+   box in the middle, where the first message of anything new is written. */
+.pane.blank::after {
+  content: "";
+  flex: 1;
+}
+
+.pane.blank .composer textarea { min-height: 72px; }
 
 .terminal-host {
   flex: 1;
@@ -1103,18 +1148,31 @@ button.row:hover { background: var(--color-surface-raised); }
 button.activity-line:hover { color: var(--color-text-secondary); }
 
 /* Under each answer, quiet until pointed at. */
-.branch {
+.answer-actions {
   align-self: flex-start;
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: var(--space-xs);
-  color: var(--color-text-tertiary);
-  font: var(--text-meta);
+  gap: var(--space-sm);
 }
 
-.branch:hover:not(:disabled) { color: var(--color-text-secondary); }
+.prompt-actions { display: flex; }
 
-.branch svg {
+/* Only there while the message is pointed at or the control has focus, holding its space so
+   nothing moves. */
+.you-group:not(:hover) .prompt-actions:not(:focus-within) { opacity: 0; }
+
+.answer-actions button,
+.prompt-actions button {
+  display: inline-flex;
+  align-items: center;
+  color: var(--color-text-tertiary);
+}
+
+.answer-actions button:hover:not(:disabled),
+.prompt-actions button:hover:not(:disabled) { color: var(--color-text-secondary); }
+
+.answer-actions svg,
+.prompt-actions svg {
   width: calc(12 * var(--unit));
   height: calc(12 * var(--unit));
 }
@@ -1501,17 +1559,38 @@ button.activity-line:hover { color: var(--color-text-secondary); }
   font: var(--text-meta);
 }
 
+/* It clips its overflow, so it leaves room above the message box for its shadow's 24px blur.
+   Below, the box keeps its old spot near the panel's edge, which cuts the shadow off anyway. */
 .dock {
   flex: none;
   overflow-y: hidden;
-  padding: 0 var(--space-xl) var(--space-md);
+  padding: 24px var(--space-xl) var(--space-md);
 }
+
+/* The same room below as above keeps the box centered on a blank pane. */
+.pane.blank .dock { padding-bottom: 24px; }
 
 /* As wide as the text in .log-in. */
 .dock > * {
   max-width: calc(var(--layout-content-width) - 2 * var(--space-xl));
   margin-inline: auto;
 }
+
+/* Once there's a transcript, the dock floats over its bottom, so the transcript and its scroll
+   bar reach the bottom of the pane and the text scrolls away behind the message box. The
+   transcript ends with room for the dock, measured in AgentPane, so its last line still comes
+   up clear of it. Above the box the text fades out, and below it the panel covers it. Only
+   what's in the dock takes the pointer, so the wheel still scrolls the transcript around it. */
+.pane:not(.blank) .dock {
+  position: absolute;
+  inset: auto 0 0;
+  pointer-events: none;
+  background: linear-gradient(transparent, var(--color-surface-panel) 24px);
+}
+
+.pane:not(.blank) .dock > * { pointer-events: auto; }
+
+.pane:not(.blank) .log-in { padding-bottom: var(--dock-height, 0px); }
 
 .dock .error { margin-top: var(--space-xs); }
 
@@ -1542,12 +1621,13 @@ button.activity-line:hover { color: var(--color-text-secondary); }
   gap: var(--space-sm);
   min-height: var(--size-input);
   padding: var(--space-sm) var(--space-md);
-  border: 1px solid var(--color-line-strong);
+  /* The shadow is its edge, with focus or without. The border stays, clear, so dropping an
+     image can show one without the box changing size. */
+  border: 1px solid transparent;
   border-radius: var(--radius-md);
   background: var(--color-surface-raised);
+  box-shadow: var(--shadow-raised);
 }
-
-.composer:focus-within { border-color: var(--color-accent-text); }
 
 .composer textarea {
   flex: none;
@@ -2308,12 +2388,13 @@ button.setting-line .name {
   padding: var(--space-xl);
 }
 
-.create-in {
+/* The new topic screen: where the topic goes above the list of what its first tab is. */
+.new-topic {
   display: flex;
   flex-direction: column;
-  gap: var(--space-sm);
+  gap: var(--space-md);
   width: 100%;
-  max-width: 720px;
+  max-width: 360px;
 }
 
 /* A new tab's import page: a search over conversations, from the top of the pane down. */
@@ -2367,12 +2448,11 @@ button.setting-line .name {
 
 .create-selects {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--space-sm);
 }
 
 .create-device { color: var(--color-text-tertiary); }
-
-.create .composer textarea { min-height: 72px; }
 
 /* A short list, so it sits where the eye already is instead of spanning the pane. */
 .new-tab {
@@ -2503,8 +2583,6 @@ button.setting-line .name {
   background: var(--color-surface-control-hover);
   color: var(--color-text-primary);
 }
-
-.create-start { align-self: flex-end; }
 
 .select-popup {
   max-height: min(380px, 56vh);

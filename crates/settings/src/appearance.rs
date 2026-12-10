@@ -497,6 +497,30 @@ const FIELDS: &[Field] = &[
         },
     },
     Field {
+        id: "appearance.layout.gradient",
+        group: "layout",
+        label: "Background gradient",
+        default: DefaultValue::Number(50.0),
+        kind: Kind::Number {
+            min: 0.0,
+            max: 100.0,
+            step: 10.0,
+            unit: "%",
+        },
+    },
+    Field {
+        id: "appearance.layout.grain",
+        group: "layout",
+        label: "Background grain",
+        default: DefaultValue::Number(50.0),
+        kind: Kind::Number {
+            min: 0.0,
+            max: 100.0,
+            step: 10.0,
+            unit: "%",
+        },
+    },
+    Field {
         id: "appearance.layout.scrollbars",
         group: "layout",
         label: "Scroll bars",
@@ -868,8 +892,10 @@ const TOKENS: &[&str] = &[
     "syntax.comment",
     "syntax.punctuation",
     "scrim",
+    "shadow.panel",
     "shadow.popover",
     "shadow.sheet",
+    "shadow.raised",
     "terminal.black",
     "terminal.red",
     "terminal.green",
@@ -975,6 +1001,13 @@ fn complete(scheme: Scheme, mut colors: Colors) -> Colors {
                 with_alpha(&color(c, "text.primary"), 0x40)
             }
         }),
+        ("shadow.panel", &|c| {
+            if dark {
+                "#00000059".to_owned()
+            } else {
+                with_alpha(&color(c, "text.primary"), 0x17)
+            }
+        }),
         ("shadow.popover", &|c| {
             if dark {
                 "#00000080".to_owned()
@@ -987,6 +1020,13 @@ fn complete(scheme: Scheme, mut colors: Colors) -> Colors {
                 "#00000099".to_owned()
             } else {
                 with_alpha(&color(c, "text.primary"), 0x2e)
+            }
+        }),
+        ("shadow.raised", &|c| {
+            if dark {
+                "#00000080".to_owned()
+            } else {
+                with_alpha(&color(c, "text.primary"), 0x30)
             }
         }),
     ];

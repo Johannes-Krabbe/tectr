@@ -10,6 +10,7 @@ import {
   type Device,
   errorText,
   type PromptImage,
+  type Provider,
   type Question,
   forgetDevice,
   reconnect,
@@ -75,8 +76,8 @@ import {
 import { appItems, type Runnable, topicItems, withRuns, workspaceItems } from "./menus";
 import { DiffPane, forgetDiffView } from "./DiffPane";
 import { TaskPane } from "./TaskPane";
-import { NEW_TAB_STATE, NewTab, type NewTabState } from "./NewTab";
-import { NewTopic, type NewTopicForm } from "./NewTopic";
+import { NEW_TAB_STATE, NewTab, type NewTabState, startAgent, type TabChoice } from "./NewTab";
+import { NewTopic } from "./NewTopic";
 import { isLoopback } from "./pathInput";
 import { appSections, settingsGroups } from "./settingsNav";
 import { Sheets, type SheetRequest } from "./Sheets";
@@ -99,6 +100,8 @@ const TerminalPane = lazy(() =>
 );
 /** Loaded soon after starting, out of the way of the first paint, so a terminal opens at once. */
 const PRELOAD_TERMINAL_MS = 2000;
+/** How long a started tab is waited for before going to it anyway. */
+const ARRIVAL_WAIT_MS = 2000;
 
 const TAB_ACTIONS: ActionId[] = [
   "global.tab_1",
@@ -159,12 +162,25 @@ export function App() {
   // What exists comes from the daemon, so every client sees the same. What this client is
   // looking at is its own, and the rest is about this keyboard and this moment.
   const [navigation, setNavigation] = useState<Navigation>(loadNavigation);
-  const [newTopicForm, setNewTopicForm] = useState<NewTopicForm>({});
+  // Whether the new topic screen makes a topic in the repo root rather than a new worktree.
+  const [newTopicAtRoot, setNewTopicAtRoot] = useState(true);
   // Each topic's new tab, kept while you look elsewhere. Topic ID to state.
   const [newTabStates, setNewTabStates] = useState<Record<string, NewTabState>>({});
   const [sheet, setSheet] = useState<SheetRequest | null>(null);
   // The tab just started here, which is chosen before the daemon's news of it arrives.
   const [startedHere, setStartedHere] = useState<string | null>(null);
+  // The last agent started here without a prompt, which has no history to wait for.
+  const [newAgent, setNewAgent] = useState<string | null>(null);
+  // A tab or topic started here that the daemon has answered for but this client hasn't heard
+  // of yet, with what to do once it has. See `whenArrived`.
+  const arriving = useRef<{
+    machineId: string;
+    topicId: string;
+    tabId: string | null;
+    view: View | null;
+    show: () => void;
+    since: number;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   // Where the keyboard goes once the screen it was waiting for has rendered.
   const focusWhenShown = useRef<(() => void) | null>(null);
@@ -341,6 +357,12 @@ export function App() {
     focusOnceShown(tabId !== shownTabId, focusPane);
   };
 
+  /** Shows a tab this client just asked the daemon for, which may not be in the list yet. */
+  const selectStartedTab = (topicId: string, tabId: string) => {
+    selectTab(topicId, tabId);
+    setStartedHere(tabId);
+  };
+
   const openRequest = (item: RequestItem) => {
     if (!item.entry) return;
     preview({ kind: "topic", machineId: item.machineId, topicId: item.entry.topic.id });
@@ -401,16 +423,64 @@ export function App() {
   /** Where the empty window's button adds a workspace: the first device that can take one. */
   const firstOnline = devices.find(isOnline);
 
-  const onTopicStarted = (machineId: string, topicId: string, sessionId: string) => {
-    setNewTopicForm({});
-    setNavigation((current) => chooseTab(current, topicId, sessionId));
-    open({ kind: "topic", machineId, topicId });
+  /** Runs `show` once the daemon's news of the topic, and of the tab when one is named, has
+   * reached this client. The daemon answers first, so going there straight away would show what
+   * was there before for a moment: the topic's other tab, or none at all. The screen it was
+   * started from stays until then, and nothing happens if it's been left meanwhile. */
+  const whenArrived = (machineId: string, topicId: string, tabId: string | null, show: () => void) => {
+    arriving.current = { machineId, topicId, tabId, view: viewNow.current, show, since: Date.now() };
+    checkArrived();
   };
 
-  /** The prompt stays in the form, because it never reached an agent. */
+  const checkArrived = () => {
+    const waiting = arriving.current;
+    if (!waiting) return;
+    const target = allTopics(devicesNow.current).find(
+      (t) => t.machineId === waiting.machineId && t.topic.id === waiting.topicId,
+    );
+    const there =
+      target !== undefined &&
+      (waiting.tabId === null ||
+        tabsOf(target.topic, target.device.state?.session_tasks).some(
+          (tab) => tab.id === waiting.tabId,
+        ));
+    // News that never comes shouldn't leave the screen stuck.
+    if (!there && Date.now() - waiting.since < ARRIVAL_WAIT_MS) return;
+    arriving.current = null;
+    if (JSON.stringify(viewNow.current) === JSON.stringify(waiting.view)) waiting.show();
+  };
+
+  useEffect(checkArrived, [devices]);
+
+  useEffect(() => {
+    const timer = setInterval(checkArrived, ARRIVAL_WAIT_MS);
+    return () => clearInterval(timer);
+  }, []);
+
+  const onTopicStarted = (machineId: string, topicId: string, tabId: string) =>
+    whenArrived(machineId, topicId, tabId, () => {
+      setNewTopicAtRoot(true);
+      setNavigation((current) => chooseTab(current, topicId, tabId));
+      open({ kind: "topic", machineId, topicId });
+      setStartedHere(tabId);
+      // Only a terminal or a diff otherwise, which no agent pane will ask about.
+      setNewAgent(tabId);
+    });
+
+  /** The new topic's own new tab carries on to choosing the conversation. */
+  const onTopicImport = (machineId: string, topicId: string) =>
+    whenArrived(machineId, topicId, null, () => {
+      setNewTopicAtRoot(true);
+      setNewTabStates((current) => ({ ...current, [topicId]: { importing: true } }));
+      setNavigation((current) => openNewTab(current, topicId));
+      open({ kind: "topic", machineId, topicId });
+    });
+
+  /** The topic is there, with its new tab to try again from. */
   const onTopicStalled = (machineId: string, topicId: string, reason: string) => {
+    setNewTopicAtRoot(true);
     open({ kind: "topic", machineId, topicId });
-    setError(`The topic was created, but its agent didn't start: ${reason}`);
+    setError(`The topic was created, but its first tab didn't open: ${reason}`);
   };
 
   const newTab = () => {
@@ -425,7 +495,7 @@ export function App() {
     setNewTabStates((current) => ({ ...current, [topicId]: state }));
     // Choosing in a topic's only tab makes it one you opened, so an agent another client
     // starts there doesn't take it away mid-sentence.
-    if (state.kind) {
+    if (state.importing) {
       setNavigation((current) =>
         current.newTabs.includes(topicId) ? current : openNewTab(current, topicId),
       );
@@ -439,16 +509,37 @@ export function App() {
       return next;
     });
 
-  /** The new tab gives way to the agent started from it. */
-  const replaceNewTab = (topicId: string, sessionId: string) => {
-    setStartedHere(sessionId);
-    setNavigation((current) => chooseTab(closeNewTab(current, topicId), topicId, sessionId));
-    focusOnceShown(true, focusPane);
+  /** The new tab gives way to what was started from it, once it's there to show. */
+  const onTabStarted = (machineId: string, topicId: string, tabId: string, isAgent = false) =>
+    whenArrived(machineId, topicId, tabId, () => {
+      forgetNewTab(topicId);
+      setStartedHere(tabId);
+      if (isAgent) setNewAgent(tabId);
+      setNavigation((current) => chooseTab(closeNewTab(current, topicId), topicId, tabId));
+      focusOnceShown(true, focusPane);
+    });
+
+  /** Starts an agent with no prompt in the new tab's place, so its slash commands are listed
+   * by the time the first message is typed. Without a provider, adding one comes first. */
+  const startAgentHere = (provider: Provider | undefined) => {
+    if (!entry || !isOnline(entry.device)) return;
+    const { machineId, topic } = entry;
+    if (!provider) {
+      openSettings(machineId);
+      return;
+    }
+    setError(null);
+    startAgent(machineId, topic.id, provider)
+      .then((sessionId) => onTabStarted(machineId, topic.id, sessionId, true))
+      .catch(reportFailure);
   };
 
-  const onTabStarted = (topicId: string, tabId: string) => {
-    forgetNewTab(topicId);
-    replaceNewTab(topicId, tabId);
+  const chooseInNewTab = (choice: TabChoice) => {
+    // What was chosen is on its way, and the new tab stays until it's there.
+    if (arriving.current) return;
+    if (choice.kind === "agent") startAgentHere(choice.provider);
+    else if (choice.kind === "terminal") openTerminal();
+    else if (choice.kind === "diff") openDiff();
   };
 
   /** Starts a shell in the topic's folder. From the new tab it takes the new tab's place. The
@@ -462,10 +553,9 @@ export function App() {
       .then((output) => {
         if (output.output !== "terminal") return;
         if (fromNewTab) {
-          onTabStarted(topic.id, output.terminal.id);
+          onTabStarted(machineId, topic.id, output.terminal.id);
         } else {
-          setStartedHere(output.terminal.id);
-          selectTab(topic.id, output.terminal.id);
+          selectStartedTab(topic.id, output.terminal.id);
         }
       })
       .catch(reportFailure);
@@ -481,10 +571,9 @@ export function App() {
       .then((output) => {
         if (output.output !== "diff") return;
         if (fromNewTab) {
-          onTabStarted(topic.id, output.diff.id);
+          onTabStarted(machineId, topic.id, output.diff.id);
         } else {
-          setStartedHere(output.diff.id);
-          selectTab(topic.id, output.diff.id);
+          selectStartedTab(topic.id, output.diff.id);
         }
       })
       .catch(reportFailure);
@@ -497,7 +586,7 @@ export function App() {
     setError(null);
     request(machineId, { command: "import_conversation", topic_id: topic.id, agent, id })
       .then((imported) => {
-        if (imported.output === "session") onTabStarted(topic.id, imported.session.id);
+        if (imported.output === "session") onTabStarted(machineId, topic.id, imported.session.id);
       })
       .catch(reportFailure);
   };
@@ -509,17 +598,11 @@ export function App() {
     const already = target === entry && onNewTab;
     setNewTabStates((current) => ({
       ...current,
-      [topicId]: { ...(current[topicId] ?? NEW_TAB_STATE), kind: "import" },
+      [topicId]: { importing: true },
     }));
     preview({ kind: "topic", machineId: target.machineId, topicId });
     setNavigation((current) => openNewTab(current, topicId));
     focusOnceShown(!already, focusPane);
-  };
-
-  /** The prompt stays in the new tab, because it never reached the agent. */
-  const onTabStalled = (topicId: string, sessionId: string, reason: string) => {
-    replaceNewTab(topicId, sessionId);
-    setError(`The agent started, but its prompt didn't reach it: ${reason}`);
   };
 
   const interrupt = () => {
@@ -900,7 +983,9 @@ export function App() {
   });
 
   return (
-    <div className="app">
+    // There is no title bar, so the window moves by its empty space: the gaps around the
+    // panel, the sidebar's top and the tab bar.
+    <div className="app" data-tauri-drag-region>
       {!settingsDevice && view?.kind !== "app_settings" && (
         <Sidebar
           devices={devices}
@@ -944,8 +1029,8 @@ export function App() {
               devices={devices}
               machineId={view.machineId}
               workspaceId={view.workspaceId}
-              form={newTopicForm}
-              onForm={setNewTopicForm}
+              atRoot={newTopicAtRoot}
+              onAtRoot={setNewTopicAtRoot}
               onWorkspace={(machineId, workspaceId) =>
                 preview({ kind: "new_topic", machineId, workspaceId })
               }
@@ -970,10 +1055,11 @@ export function App() {
                   focusSidebar();
                   return;
                 }
-                setNewTopicForm({});
+                setNewTopicAtRoot(true);
                 open(back);
               }}
               onStarted={onTopicStarted}
+              onImport={onTopicImport}
               onStalled={onTopicStalled}
             />
           ) : view?.kind === "workspace" && pageDevice && pageWorkspace ? (
@@ -1025,8 +1111,8 @@ export function App() {
             </>
           ) : entry ? (
             <>
-              <div className="tab-bar">
-                <div className="tabs" role="tablist">
+              <div className="tab-bar" data-tauri-drag-region>
+                <div className="tabs" role="tablist" data-tauri-drag-region>
                   {tabIds.map((id, index) => {
                     const s = sessions.find((other) => other.id === id);
                     const tab = tabs.find((other) => other.id === id);
@@ -1107,7 +1193,8 @@ export function App() {
                   worktree={topicWorktree(entry.topic)}
                   folder={topicWorktree(entry.topic)?.path ?? entry.workspace.path}
                   onInterrupt={isActive(session) ? interrupt : undefined}
-                  onBranched={(id) => selectTab(entry.topic.id, id)}
+                  onBranched={(id) => selectStartedTab(entry.topic.id, id)}
+                  isNew={session.id === newAgent}
                 />
               ) : shownTerminal ? (
                 <Suspense fallback={<div className="pane terminal" />}>
@@ -1143,14 +1230,8 @@ export function App() {
                   online={isOnline(entry.device)}
                   state={newTabStates[entry.topic.id] ?? NEW_TAB_STATE}
                   onState={(state) => setNewTabState(entry.topic.id, state)}
-                  onSettings={openSettings}
-                  onTerminal={openTerminal}
-                  onDiff={openDiff}
+                  onChoose={chooseInNewTab}
                   onImport={importConversation}
-                  onStarted={(sessionId) => onTabStarted(entry.topic.id, sessionId)}
-                  onStalled={(sessionId, reason) =>
-                    onTabStalled(entry.topic.id, sessionId, reason)
-                  }
                 />
               )}
             </>
