@@ -184,6 +184,13 @@ const MIGRATIONS: &[&str] = &[
     DELETE FROM meta WHERE key = 'remote_key';
     CREATE TABLE net_entries (entry TEXT PRIMARY KEY);
 ",
+    // Workspaces and topics can be put in any order, which starts as the order they were added.
+    "
+    ALTER TABLE workspaces ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+    UPDATE workspaces SET position = rowid;
+    ALTER TABLE topics ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+    UPDATE topics SET position = rowid;
+",
 ];
 
 pub struct Store {
@@ -293,7 +300,8 @@ impl Store {
 
     pub fn load_state(&self, machine: Machine) -> Result<DaemonState> {
         let mut workspaces = self.collect(
-            "SELECT id, name, path, mcp FROM workspaces WHERE closed_at_ms IS NULL ORDER BY rowid",
+            "SELECT id, name, path, mcp FROM workspaces WHERE closed_at_ms IS NULL
+             ORDER BY position, rowid",
             [],
             workspace_row,
         )?;
@@ -385,7 +393,7 @@ impl Store {
     fn fill_workspace(&self, workspace: &mut Workspace) -> Result<()> {
         workspace.topics = self.collect(
             "SELECT id, name, worktree_id FROM topics
-             WHERE workspace_id = ?1 AND archived_at_ms IS NULL ORDER BY rowid",
+             WHERE workspace_id = ?1 AND archived_at_ms IS NULL ORDER BY position, rowid",
             [&workspace.id.0],
             topic_row,
         )?;
@@ -550,16 +558,70 @@ impl Store {
     pub fn workspace_position(&self, id: &WorkspaceId) -> Result<u32> {
         Ok(self.conn.query_row(
             "SELECT COUNT(*) FROM workspaces WHERE closed_at_ms IS NULL
-             AND rowid < (SELECT rowid FROM workspaces WHERE id = ?1)",
+             AND (position, rowid) < (SELECT position, rowid FROM workspaces WHERE id = ?1)",
             [&id.0],
             |row| row.get(0),
         )?)
     }
 
+    /// How many of its workspace's open topics come before this one, which is where restoring
+    /// it puts it.
+    pub fn topic_position(&self, id: &TopicId) -> Result<u32> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM topics AS other, topics AS this
+             WHERE this.id = ?1 AND other.workspace_id = this.workspace_id
+             AND other.archived_at_ms IS NULL
+             AND (other.position, other.rowid) < (this.position, this.rowid)",
+            [&id.0],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Puts the open workspaces in `order`, which names each of them.
+    pub fn reorder_workspaces(&self, order: &[WorkspaceId]) -> Result<()> {
+        let ids: Vec<&str> = order.iter().map(|id| id.0.as_str()).collect();
+        self.reorder("workspaces", &ids)
+    }
+
+    /// Puts a workspace's open topics in `order`, which names each of them.
+    pub fn reorder_topics(&self, order: &[TopicId]) -> Result<()> {
+        let ids: Vec<&str> = order.iter().map(|id| id.0.as_str()).collect();
+        self.reorder("topics", &ids)
+    }
+
+    /// Hands the positions these rows have between them out again in the new order, so closed
+    /// and archived ones keep their places among them and come back where they were.
+    fn reorder(&self, table: &str, ids: &[&str]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut positions = Vec::with_capacity(ids.len());
+        for id in ids {
+            let position: i64 = tx.query_row(
+                &format!("SELECT position FROM {table} WHERE id = ?1"),
+                [id],
+                |row| row.get(0),
+            )?;
+            positions.push(position);
+        }
+        positions.sort_unstable();
+        // Tied positions fall back to the order rows were added in, so they're spread apart.
+        for index in 1..positions.len() {
+            positions[index] = positions[index].max(positions[index - 1] + 1);
+        }
+        for (id, position) in ids.iter().zip(positions) {
+            tx.execute(
+                &format!("UPDATE {table} SET position = ?2 WHERE id = ?1"),
+                params![id, position],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Every topic a workspace has, archived ones too, with their tabs.
     pub fn every_topic(&self, workspace_id: &WorkspaceId) -> Result<Vec<Topic>> {
         let mut topics = self.collect(
-            "SELECT id, name, worktree_id FROM topics WHERE workspace_id = ?1 ORDER BY rowid",
+            "SELECT id, name, worktree_id FROM topics WHERE workspace_id = ?1
+             ORDER BY position, rowid",
             [&workspace_id.0],
             topic_row,
         )?;
@@ -763,7 +825,8 @@ impl Store {
 
     pub fn insert_workspace(&self, workspace: &Workspace) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO workspaces (id, name, path) VALUES (?1, ?2, ?3)",
+            "INSERT INTO workspaces (id, name, path, position)
+             VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(position), 0) + 1 FROM workspaces))",
             params![workspace.id.0, workspace.name, workspace.path],
         )?;
         Ok(())
@@ -778,7 +841,8 @@ impl Store {
     ) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "INSERT INTO topics (id, workspace_id, name, auto_named) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO topics (id, workspace_id, name, auto_named, position)
+             VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(position), 0) + 1 FROM topics))",
             params![topic.id.0, workspace_id.0, topic.name, auto_named],
         )?;
         for worktree in &topic.worktrees {

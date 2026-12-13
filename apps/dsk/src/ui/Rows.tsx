@@ -62,24 +62,70 @@ export function onRowKeys(event: ReactKeyboardEvent<HTMLElement>) {
     act(event, "rows.last", go(rows.length - 1));
 }
 
-/** A titled run of rows, with what applies to all of them, like Add, beside the title. */
-export function SettingsGroupBox({
+/** The top of a page: its name, a line of what it is, and its menu at the end. */
+export function PageHead({
   title,
+  sub,
+  actions,
+}: {
+  title: string;
+  sub?: ReactNode;
+  actions?: ReactNode;
+}) {
+  return (
+    <header className="page-head">
+      <div className="page-heading">
+        <h1 className="page-title">{title}</h1>
+        {sub && <p className="page-sub">{sub}</p>}
+      </div>
+      {actions}
+    </header>
+  );
+}
+
+/** A titled part of a page, like a device's workspaces or its agents, under a rule, with what
+ * applies to all of it, like Add, at the end of its heading. Every section of every page has
+ * this one heading, so the pages read alike. */
+export function PageSection({
+  title,
+  count,
   actions,
   children,
 }: {
   title: string;
+  /** How many there are, when the section is a list. Zero says nothing. */
+  count?: number;
   actions?: ReactNode;
   children: ReactNode;
 }) {
   return (
-    <section className="settings-group">
-      <div className="settings-group-head">
-        <h3 className="settings-group-title">{title}</h3>
-        {actions}
+    <section className="page-section">
+      <div className="page-section-head">
+        <h2 className="page-section-title">{title}</h2>
+        {count !== undefined && count > 0 && <span className="page-count">{count}</span>}
+        {actions && <span className="page-section-actions">{actions}</span>}
       </div>
-      <div className="settings-rows">{children}</div>
+      {children}
     </section>
+  );
+}
+
+/** A section that is only rows. */
+export function SettingsGroupBox({
+  title,
+  count,
+  actions,
+  children,
+}: {
+  title: string;
+  count?: number;
+  actions?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <PageSection title={title} count={count} actions={actions}>
+      <div className="settings-rows">{children}</div>
+    </PageSection>
   );
 }
 

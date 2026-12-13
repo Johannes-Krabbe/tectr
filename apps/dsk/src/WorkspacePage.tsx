@@ -39,7 +39,7 @@ import { homeShort, isOnline, STATE_LABEL, tabsOf, topicState } from "./model";
 import { Icon } from "./ui/Icon";
 import { MenuButton, type MenuGroups, RightClickMenu } from "./ui/Menu";
 import { Choice, Picker } from "./ui/Picker";
-import { onRowKeys, SettingRow, Switch, useRovingList } from "./ui/Rows";
+import { onRowKeys, PageHead, PageSection, SettingRow, Switch, useRovingList } from "./ui/Rows";
 import { StatusIcon } from "./ui/StatusIcon";
 
 type PageRow =
@@ -292,7 +292,7 @@ export function WorkspacePage({
   const addRow = (id: string, label: string, run: () => void) => (
     <button
       key={id}
-      className="setting-line workspace-empty"
+      className="setting-line page-add"
       data-setting=""
       disabled={!online}
       onClick={run}
@@ -312,7 +312,7 @@ export function WorkspacePage({
   ) => (
     <button
       ref={ref}
-      className="workspace-disclosure"
+      className="page-disclosure"
       aria-expanded={open}
       data-setting=""
       disabled={!online}
@@ -320,14 +320,14 @@ export function WorkspacePage({
     >
       <Icon name={open ? "fold" : "unfold"} />
       <span>{label}</span>
-      {count !== undefined && count > 0 && <span className="workspace-count">{count}</span>}
+      {count !== undefined && count > 0 && <span className="page-count">{count}</span>}
     </button>
   );
 
   const archivedRows = () => {
-    if (archivedError) return <p className="error workspace-error">{archivedError}</p>;
-    if (archived === null) return <p className="settings-note workspace-note">Loading</p>;
-    if (archived.length === 0) return <p className="settings-note workspace-note">No archived topics</p>;
+    if (archivedError) return <p className="error page-error">{archivedError}</p>;
+    if (archived === null) return <p className="settings-note">Loading</p>;
+    if (archived.length === 0) return <p className="settings-note">No archived topics</p>;
     return (
       <div className="settings-rows">
         {archived.map((topic) => {
@@ -358,9 +358,9 @@ export function WorkspacePage({
   /** What the device's library has that this workspace doesn't, each a row away from added,
    * then copying another workspace's, then making a new one. */
   const libraryRows = () => (
-    <div ref={libraryArea} className="settings-rows workspace-library">
+    <div ref={libraryArea} className="settings-rows">
       {addable.length === 0 && (
-        <p className="settings-note workspace-note">Every server in the library is here</p>
+        <p className="settings-note">Every server in the library is here</p>
       )}
       {addable.map((server) => {
         const busy = requests.busy[server.id];
@@ -542,54 +542,46 @@ export function WorkspacePage({
       ]
     : [];
 
-  const section = (title: string, count: number, add: { label: string; run: () => void }) => (
-    <div className="workspace-section-head">
-      <h2 className="workspace-section-title">{title}</h2>
-      {count > 0 && <span className="workspace-count">{count}</span>}
-      <button
-        className="icon-button"
-        disabled={!online}
-        title={add.label}
-        aria-label={add.label}
-        onClick={add.run}
-      >
-        <Icon name="add" />
-      </button>
-    </div>
+  const addButton = (label: string, run: () => void) => (
+    <button className="icon-button" disabled={!online} title={label} aria-label={label} onClick={run}>
+      <Icon name="add" />
+    </button>
   );
 
   return (
     <>
       <div
         ref={page}
-        className="pane settings workspace-page"
+        className="pane page"
         // Where the keyboard lands when the page opens, so Tab and the row keys start from the
         // top. Not a Tab stop. Esc goes back to the sidebar, which App does for every pane.
         tabIndex={-1}
         onKeyDown={(event) => onRowKeys(event)}
       >
-        <div className="settings-in workspace-in">
-          <header className="workspace-head">
-            <div className="workspace-heading">
-              <h1 className="workspace-title">{workspace.name}</h1>
-              <p className="workspace-sub">
+        <div className="page-in">
+          <PageHead
+            title={workspace.name}
+            sub={
+              <>
                 <span>{online ? deviceName : `${deviceName} is offline`}</span>
                 <span className="code" title={workspace.path}>
                   {homeShort(workspace.path)}
                 </span>
-              </p>
-            </div>
-            {pageMenu.length > 0 && (
-              <MenuButton label={`Actions for ${workspace.name}`} className="icon-button" groups={pageMenu}>
-                <Icon name="more" />
-              </MenuButton>
-            )}
-          </header>
-          <section className="workspace-section">
-            {section("Topics", workspace.topics.length, {
-              label: "New topic",
-              run: onNewTopic,
-            })}
+              </>
+            }
+            actions={
+              pageMenu.length > 0 && (
+                <MenuButton label={`Actions for ${workspace.name}`} className="icon-button" groups={pageMenu}>
+                  <Icon name="more" />
+                </MenuButton>
+              )
+            }
+          />
+          <PageSection
+            title="Topics"
+            count={workspace.topics.length}
+            actions={addButton("New topic", onNewTopic)}
+          >
             {/* One Tab stop, with the row keys moving through the topics and on to the servers. */}
             <div className="settings-rows">
               {topicRows.map((row, index) =>
@@ -604,12 +596,12 @@ export function WorkspacePage({
               archivedToggle,
             )}
             {archivedOpen && archivedRows()}
-          </section>
-          <section className="workspace-section">
-            {section("MCP servers", servers.length, {
-              label: "Add MCP server",
-              run: openLibrary,
-            })}
+          </PageSection>
+          <PageSection
+            title="MCP servers"
+            count={servers.length}
+            actions={addButton("Add MCP server", openLibrary)}
+          >
             {servers.length > 0 && (
               <RightClickMenu render={<div className="settings-rows" />} groupsAt={serverMenuAt}>
                 {servers.map(serverRow)}
@@ -621,8 +613,8 @@ export function WorkspacePage({
                 {libraryOpen && libraryRows()}
               </>
             )}
-            {requests.errors[WHOLE_LIST] && <p className="error workspace-error">{requests.errors[WHOLE_LIST]}</p>}
-          </section>
+            {requests.errors[WHOLE_LIST] && <p className="error page-error">{requests.errors[WHOLE_LIST]}</p>}
+          </PageSection>
         </div>
       </div>
       {form?.kind === "edit" && machineId && (

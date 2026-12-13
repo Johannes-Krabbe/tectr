@@ -11,7 +11,6 @@ import {
   request,
   type Workspace,
 } from "./engine";
-import { KeepAwakeFor } from "./KeepAwake";
 import {
   archiveLosses,
   cloneProgress,
@@ -20,14 +19,16 @@ import {
   deviceStatus,
   homeShort,
   isOnline,
+  runningIn,
   STATE_LABEL,
   workspaceState,
 } from "./model";
-import { NetSettings } from "./Nets";
+import { memberDevice, NetSettings } from "./Nets";
+import { isLoopback } from "./pathInput";
 import type { SheetRequest } from "./Sheets";
 import { Icon } from "./ui/Icon";
 import { MenuButton, type MenuGroups, RightClickMenu } from "./ui/Menu";
-import { onRowKeys, SettingRow, useRovingList } from "./ui/Rows";
+import { onRowKeys, PageHead, PageSection, SettingRow, useRovingList } from "./ui/Rows";
 import { StatusIcon } from "./ui/StatusIcon";
 import { useNow } from "./ui/useNow";
 
@@ -50,10 +51,10 @@ export interface NetActions {
   onOpenDevice: (device: Device) => void;
 }
 
-/** A device's own page: how it is, keeping it awake, its workspaces and the closed ones, which
- * expand in place under the open ones like a workspace's archived topics, then its settings,
- * its agents, its MCP servers and its net. The workspaces are one Tab stop with the arrows
- * moving through them, and each one's menu is a Tab away. */
+/** A device's own page: how it is, its workspaces and the closed ones, which expand in place
+ * under the open ones like a workspace's archived topics, then its settings, its agents, its
+ * MCP servers and its net. The workspaces are one Tab stop with the arrows moving through them,
+ * and each one's menu is a Tab away. */
 export function DevicePage({
   device,
   workspaceMenu,
@@ -78,7 +79,10 @@ export function DevicePage({
   const clones = state?.clones ?? [];
   const now = useNow(state?.awake_until_ms !== undefined);
   const status = deviceStatus(device, now);
-  const [error, setError] = useState<string | null>(null);
+  const running = workspaces.reduce((sum, workspace) => sum + runningIn(workspace), 0);
+  const netDomain = net.nets.find((n) =>
+    n.members.some((member) => memberDevice(net.devices, n, member) === device),
+  )?.domain;
   // Null while they're being asked for.
   const [closed, setClosed] = useState<ClosedWorkspace[] | null>(null);
   const [closedError, setClosedError] = useState<string | null>(null);
@@ -183,7 +187,7 @@ export function DevicePage({
         >
           <StatusIcon state={loud ? urgent : online ? "idle" : "stale"} />
           <span className="name">{workspace.name}</span>
-          <span className="device-path code">{homeShort(workspace.path)}</span>
+          <span className="page-path code">{homeShort(workspace.path)}</span>
           {loud && (
             <span className={`meta ${urgent === "waiting" ? "alert" : urgent === "failed" ? "bad" : ""}`}>
               {count > 1 ? `${count} ${STATE_LABEL[urgent].toLowerCase()}` : STATE_LABEL[urgent]}
@@ -209,9 +213,9 @@ export function DevicePage({
   };
 
   const closedRows = () => {
-    if (closedError) return <p className="error workspace-error">{closedError}</p>;
-    if (closed === null) return <p className="settings-note workspace-note">Loading</p>;
-    if (closed.length === 0) return <p className="settings-note workspace-note">No closed workspaces</p>;
+    if (closedError) return <p className="error page-error">{closedError}</p>;
+    if (closed === null) return <p className="settings-note">Loading</p>;
+    if (closed.length === 0) return <p className="settings-note">No closed workspaces</p>;
     return (
       <div className="settings-rows">
         {closed.map((workspace) => {
@@ -300,37 +304,38 @@ export function DevicePage({
 
   return (
     <div
-      className="pane settings workspace-page"
+      className="pane page"
       // Where the keyboard lands when the page opens, so Tab and the row keys start from the top.
       // Not a Tab stop. Esc goes back to the sidebar, which App does for every pane.
       tabIndex={-1}
       onKeyDown={(event) => onRowKeys(event)}
     >
-      <div className="settings-in workspace-in">
-        <header className="workspace-head">
-          <div className="workspace-heading">
-            <h1 className="workspace-title">{name}</h1>
-            <p className="workspace-sub" title={connectionProblem(device)}>
-              <span className={status?.alert ? "meta alert" : undefined}>{status?.text ?? "Online"}</span>
-            </p>
-          </div>
-          {state && (
-            <span className="device-awake">
-              <span>Keep awake</span>
-              <KeepAwakeFor device={device} onError={setError} />
-            </span>
-          )}
-          {pageMenu.length > 0 && (
-            <MenuButton label={`Actions for ${name}`} className="icon-button" groups={pageMenu}>
-              <Icon name="more" />
-            </MenuButton>
-          )}
-        </header>
-        {error && <p className="error workspace-error">{error}</p>}
-        <section className="workspace-section">
-          <div className="workspace-section-head">
-            <h2 className="workspace-section-title">Workspaces</h2>
-            {workspaces.length > 0 && <span className="workspace-count">{workspaces.length}</span>}
+      <div className="page-in">
+        <PageHead
+          title={name}
+          sub={
+            <>
+              <span className="page-status" title={connectionProblem(device)}>
+                <span className={online && !status?.alert ? "dot" : "dot off"} />
+                <span className={status?.alert ? "alert" : undefined}>{status?.text ?? "Online"}</span>
+              </span>
+              {isLoopback(device.url) && <span>This machine</span>}
+              {netDomain && <span className="code">{netDomain}</span>}
+              {running > 0 && <span>{counted(running, "agent")} running</span>}
+            </>
+          }
+          actions={
+            pageMenu.length > 0 && (
+              <MenuButton label={`Actions for ${name}`} className="icon-button" groups={pageMenu}>
+                <Icon name="more" />
+              </MenuButton>
+            )
+          }
+        />
+        <PageSection
+          title="Workspaces"
+          count={workspaces.length}
+          actions={
             <button
               className="icon-button"
               disabled={!online}
@@ -340,7 +345,8 @@ export function DevicePage({
             >
               <Icon name="add" />
             </button>
-          </div>
+          }
+        >
           {workspaces.length > 0 ? (
             <RightClickMenu render={<div className="settings-rows" />} groupsAt={workspaceMenuAt}>
               {workspaces.map(workspaceRow)}
@@ -348,7 +354,7 @@ export function DevicePage({
           ) : (
             <div className="settings-rows">
               <button
-                className="setting-line workspace-empty"
+                className="setting-line page-add"
                 data-setting=""
                 disabled={!online}
                 onClick={onAddWorkspace}
@@ -360,7 +366,7 @@ export function DevicePage({
           )}
           {clones.length > 0 && cloneRows()}
           <button
-            className="workspace-disclosure"
+            className="page-disclosure"
             aria-expanded={closedOpen}
             data-setting=""
             disabled={!online}
@@ -368,10 +374,10 @@ export function DevicePage({
           >
             <Icon name={closedOpen ? "fold" : "unfold"} />
             <span>Closed workspaces</span>
-            {closed !== null && closed.length > 0 && <span className="workspace-count">{closed.length}</span>}
+            {closed !== null && closed.length > 0 && <span className="page-count">{closed.length}</span>}
           </button>
           {closedOpen && online && closedRows()}
-        </section>
+        </PageSection>
         <DeviceSettings device={device} />
         <NetSettings
           device={device}

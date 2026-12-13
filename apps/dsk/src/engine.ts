@@ -626,6 +626,8 @@ export type Command =
   | { command: "create_workspace"; path: string }
   | { command: "close_workspace"; workspace_id: string; force?: boolean }
   | { command: "open_workspace"; workspace_id: string }
+  /** `index` counts the device's other open workspaces, so the order is the same everywhere. */
+  | { command: "reorder_workspace"; workspace_id: string; index: number }
   | { command: "list_closed_workspaces" }
   | { command: "remove_workspace"; workspace_id: string; force?: boolean }
   | { command: "list_folders"; path: string }
@@ -636,6 +638,8 @@ export type Command =
   | { command: "dismiss_clone"; path: string }
   | { command: "create_topic"; workspace_id: string; name: string | null; at_root: boolean }
   | { command: "rename_topic"; topic_id: string; name: string }
+  /** Within its workspace, counting its other open topics. */
+  | { command: "reorder_topic"; topic_id: string; index: number }
   | { command: "archive_topic"; topic_id: string; force?: boolean }
   | { command: "restore_topic"; topic_id: string }
   | { command: "list_archived_topics" }

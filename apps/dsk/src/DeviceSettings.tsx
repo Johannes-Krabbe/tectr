@@ -9,6 +9,7 @@ import {
   request,
 } from "./engine";
 import { act } from "./keybinds";
+import { KeepAwakeFor } from "./KeepAwake";
 import { McpSettings } from "./McpServers";
 import {
   defaultEffort,
@@ -57,7 +58,6 @@ export function DeviceSettings({ device }: { device: Device }) {
   if (!device.state || !isOnline(device)) return null;
   return (
     <>
-      <DaemonConfigNote device={device} />
       <General device={device} />
       <Providers device={device} />
       <McpSettings device={device} />
@@ -65,7 +65,8 @@ export function DeviceSettings({ device }: { device: Device }) {
   );
 }
 
-/** The device's own name and power settings, each changed right in its row. */
+/** The device's own name and power settings, each changed right in its row, and the
+ * daemon.lua that can set them. */
 function General({ device }: { device: Device }) {
   const state = device.state;
   const online = isOnline(device);
@@ -97,70 +98,72 @@ function General({ device }: { device: Device }) {
   };
 
   return (
-    <>
-      {error && <p className="error settings-problem">{error}</p>}
-      <SettingsGroupBox title="Device">
-        <SettingRow label="Name">
-          <input
-            className="settings-input"
-            value={name ?? state.machine.name}
-            disabled={!online || setInConfig(device, "name")}
-            title={setInConfig(device, "name") ? SET_IN_CONFIG : undefined}
-            aria-label="Device name"
-            placeholder="hostname"
-            spellCheck={false}
-            autoCorrect="off"
-            autoCapitalize="off"
-            onChange={(event) => setName(event.target.value)}
-            // Switching to another app blurs it too, and that isn't being done with it.
-            onBlur={() => {
-              if (document.hasFocus()) saveName();
-            }}
-            onKeyDown={(event) => {
-              // Done typing hands the keyboard to the row, so the row keys carry on from here.
-              // Leaving the box is what saves.
-              const box = event.currentTarget;
-              const toRow = () => box.closest<HTMLElement>("[data-setting]")?.focus();
-              if (act(event, "sheet.submit", toRow)) return;
-              act(event, "sheet.cancel", () => {
-                setName(null);
-                // Reverted first, so the blur that follows has nothing to save.
-                requestAnimationFrame(toRow);
-              });
-            }}
-          />
-        </SettingRow>
-        <SettingRow
-          label="Keep awake while agents work"
-          // Left turns it off and right on, the way its switch slides.
-          onStep={(direction) => {
-            if (setInConfig(device, "keep_awake")) return;
-            if ((direction > 0) !== keepsAwake(state)) toggleKeepAwake();
+    <SettingsGroupBox title="Device">
+      {error && <p className="error page-error">{error}</p>}
+      <SettingRow label="Name">
+        <input
+          className="settings-input"
+          value={name ?? state.machine.name}
+          disabled={!online || setInConfig(device, "name")}
+          title={setInConfig(device, "name") ? SET_IN_CONFIG : undefined}
+          aria-label="Device name"
+          placeholder="hostname"
+          spellCheck={false}
+          autoCorrect="off"
+          autoCapitalize="off"
+          onChange={(event) => setName(event.target.value)}
+          // Switching to another app blurs it too, and that isn't being done with it.
+          onBlur={() => {
+            if (document.hasFocus()) saveName();
           }}
-        >
-          <Switch
-            label="Keep awake while agents work"
-            checked={keepsAwake(state)}
-            disabled={!online || setInConfig(device, "keep_awake")}
-            title={setInConfig(device, "keep_awake") ? SET_IN_CONFIG : undefined}
-            onChange={toggleKeepAwake}
-          />
-        </SettingRow>
-      </SettingsGroupBox>
-    </>
+          onKeyDown={(event) => {
+            // Done typing hands the keyboard to the row, so the row keys carry on from here.
+            // Leaving the box is what saves.
+            const box = event.currentTarget;
+            const toRow = () => box.closest<HTMLElement>("[data-setting]")?.focus();
+            if (act(event, "sheet.submit", toRow)) return;
+            act(event, "sheet.cancel", () => {
+              setName(null);
+              // Reverted first, so the blur that follows has nothing to save.
+              requestAnimationFrame(toRow);
+            });
+          }}
+        />
+      </SettingRow>
+      <SettingRow
+        label="Keep awake while agents work"
+        // Left turns it off and right on, the way its switch slides.
+        onStep={(direction) => {
+          if (setInConfig(device, "keep_awake")) return;
+          if ((direction > 0) !== keepsAwake(state)) toggleKeepAwake();
+        }}
+      >
+        <Switch
+          label="Keep awake while agents work"
+          checked={keepsAwake(state)}
+          disabled={!online || setInConfig(device, "keep_awake")}
+          title={setInConfig(device, "keep_awake") ? SET_IN_CONFIG : undefined}
+          onChange={toggleKeepAwake}
+        />
+      </SettingRow>
+      <SettingRow label="Keep awake for a while">
+        <KeepAwakeFor device={device} onError={setError} />
+      </SettingRow>
+      <DaemonConfig device={device} />
+    </SettingsGroupBox>
   );
 }
 
 /** Where the device's daemon.lua is, and what's wrong with it. That file is only ever edited
  * on its own machine, so this is all that can be done about it from here. */
-function DaemonConfigNote({ device }: { device: Device }) {
+function DaemonConfig({ device }: { device: Device }) {
   const config = device.state?.config;
   if (!config?.path) return null;
   const problems = config.problems ?? [];
   return (
-    <SettingsGroupBox title="daemon.lua">
+    <>
       <SettingRow
-        label="Config"
+        label="daemon.lua"
         detail={config.path}
         meta={
           <span className={problems.length > 0 ? "meta alert" : "meta"}>
@@ -173,11 +176,11 @@ function DaemonConfigNote({ device }: { device: Device }) {
         }
       />
       {problems.map((problem) => (
-        <p key={problem} className="error settings-problem">
+        <p key={problem} className="error page-error">
           {problem}
         </p>
       ))}
-    </SettingsGroupBox>
+    </>
   );
 }
 
@@ -329,6 +332,7 @@ function Providers({ device }: { device: Device }) {
       <SettingRow
         key={target.agent}
         label={target.name}
+        dim
         meta={doing || target.missing ? <span className="meta">{doing ?? target.missing}</span> : undefined}
         error={errors[target.agent]}
       >
@@ -345,18 +349,15 @@ function Providers({ device }: { device: Device }) {
     );
   };
 
+  // The added ones first, then the ones it could add, dimmed until they are.
   return (
-    <>
-      {checkError && <p className="error settings-problem">{checkError}</p>}
-      <SettingsGroupBox title="Agents">
-        {!candidates && !checkError && <p className="settings-note">Checking this device</p>}
-        {candidates && all.length === 0 && <p className="settings-note">No agents found on this device</p>}
-        {added.map(addedRow)}
-      </SettingsGroupBox>
-      {available.length > 0 && (
-        <SettingsGroupBox title="Agents you can add">{available.map(availableRow)}</SettingsGroupBox>
-      )}
-    </>
+    <SettingsGroupBox title="Agents" count={added.length}>
+      {checkError && <p className="error page-error">{checkError}</p>}
+      {!candidates && !checkError && <p className="settings-note">Checking this device</p>}
+      {candidates && all.length === 0 && <p className="settings-note">No agents found on this device</p>}
+      {added.map(addedRow)}
+      {available.map(availableRow)}
+    </SettingsGroupBox>
   );
 }
 

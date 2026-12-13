@@ -325,6 +325,12 @@ pub enum Command {
     OpenWorkspace {
         workspace_id: WorkspaceId,
     },
+    /// Put a workspace at `index` among the device's open workspaces, counted after it's taken
+    /// out, so the order is the same for every client. An index past the end puts it last.
+    ReorderWorkspace {
+        workspace_id: WorkspaceId,
+        index: u32,
+    },
     ListClosedWorkspaces,
     /// Forget a closed workspace: its topics, tabs and transcripts, and the worktrees and
     /// branches tectr made for it. The repo's own folder is never touched. Without `force`,
@@ -373,6 +379,13 @@ pub enum Command {
     RenameTopic {
         topic_id: TopicId,
         name: String,
+    },
+    /// Put a topic at `index` among its workspace's open topics, as
+    /// [`Command::ReorderWorkspace`] does. A topic stays in its workspace, since its folders
+    /// belong to that repo.
+    ReorderTopic {
+        topic_id: TopicId,
+        index: u32,
     },
     /// Stop the topic's agents, take it out of the app and remove its worktrees and the branches
     /// tectr made for them, uncommitted work and unpushed commits included. The repo's own folder
@@ -1148,14 +1161,12 @@ impl DaemonState {
                 self.machine.name = name.clone();
             }
             StateChange::WorkspaceAdded { workspace, at } => {
-                match (self.workspace(&workspace.id).is_some(), at) {
-                    (false, Some(at)) => {
-                        let at = (*at as usize).min(self.workspaces.len());
-                        self.workspaces.insert(at, workspace.clone());
-                    }
-                    _ => upsert(&mut self.workspaces, workspace.clone(), |w| &w.id),
-                }
+                insert_at(&mut self.workspaces, workspace.clone(), *at, |w| &w.id);
             }
+            StateChange::WorkspaceReordered {
+                workspace_id,
+                index,
+            } => reorder(&mut self.workspaces, workspace_id, *index, |w| &w.id),
             StateChange::WorkspaceRemoved { workspace_id } => {
                 if let Some(workspace) = self.workspace(workspace_id) {
                     let gone: Vec<SessionId> = workspace
@@ -1175,15 +1186,21 @@ impl DaemonState {
             StateChange::TopicAdded {
                 workspace_id,
                 topic,
+                at,
             } => {
                 if let Some(workspace) = self.workspaces.iter_mut().find(|w| &w.id == workspace_id)
                 {
-                    upsert(&mut workspace.topics, topic.clone(), |t| &t.id);
+                    insert_at(&mut workspace.topics, topic.clone(), *at, |t| &t.id);
                 }
             }
             StateChange::TopicRenamed { topic_id, name } => {
                 if let Some(topic) = self.topic_mut(topic_id) {
                     topic.name = name.clone();
+                }
+            }
+            StateChange::TopicReordered { topic_id, index } => {
+                for workspace in &mut self.workspaces {
+                    reorder(&mut workspace.topics, topic_id, *index, |t| &t.id);
                 }
             }
             StateChange::TopicRemoved { topic_id } => {
@@ -1444,6 +1461,32 @@ impl DaemonState {
             .flat_map(|t| &mut t.sessions)
             .find(|s| &s.id == id)
     }
+}
+
+/// Replaces an item that's there already, and otherwise puts it at `at`, or last.
+fn insert_at<T, K: PartialEq>(
+    items: &mut Vec<T>,
+    item: T,
+    at: Option<u32>,
+    key: impl Fn(&T) -> &K,
+) {
+    match at {
+        Some(at) if !items.iter().any(|existing| key(existing) == key(&item)) => {
+            let at = (at as usize).min(items.len());
+            items.insert(at, item);
+        }
+        _ => upsert(items, item, key),
+    }
+}
+
+/// Moves an item to `index`, counted without it, which does nothing more the second time.
+pub fn reorder<T, K: PartialEq>(items: &mut Vec<T>, id: &K, index: u32, key: impl Fn(&T) -> &K) {
+    let Some(from) = items.iter().position(|item| key(item) == id) else {
+        return;
+    };
+    let item = items.remove(from);
+    let to = (index as usize).min(items.len());
+    items.insert(to, item);
 }
 
 fn upsert<T, K: PartialEq>(items: &mut Vec<T>, item: T, key: impl Fn(&T) -> &K) {
@@ -1955,13 +1998,27 @@ pub enum StateChange {
     WorkspaceRemoved {
         workspace_id: WorkspaceId,
     },
+    /// It moved to `index` among the open workspaces.
+    WorkspaceReordered {
+        workspace_id: WorkspaceId,
+        index: u32,
+    },
     TopicAdded {
         workspace_id: WorkspaceId,
         topic: Topic,
+        /// Where it goes among its workspace's topics, for one restored. Without it, it goes
+        /// last.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u32>,
     },
     TopicRenamed {
         topic_id: TopicId,
         name: String,
+    },
+    /// It moved to `index` among its workspace's topics.
+    TopicReordered {
+        topic_id: TopicId,
+        index: u32,
     },
     /// It was archived, along with its tabs. Any open approvals and drafts of its sessions are
     /// reported as resolved and emptied before this. Restoring it adds it again.
@@ -2748,6 +2805,19 @@ mod tests {
         state.apply(&closed);
         state.apply(&closed);
         assert_eq!(state.workspaces.len(), 1);
+    }
+
+    #[test]
+    fn reordering_moves_an_item_once() {
+        let mut ids: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+        let mut put = |id: &str, index| reorder(&mut ids, &id.to_owned(), index, |id| id);
+        put("a", 2);
+        put("a", 2);
+        put("c", 0);
+        // Past the end is last, and an item that isn't there changes nothing.
+        put("b", 9);
+        put("z", 0);
+        assert_eq!(ids, ["c", "a", "b"]);
     }
 
     #[test]

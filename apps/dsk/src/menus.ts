@@ -16,7 +16,23 @@ export interface Runnable extends ActionItem {
   items?: { id: string; label: string; run: () => void }[];
 }
 
+/** Where an item can go among its others in the sidebar, which dragging does too. */
+export interface Place {
+  up: boolean;
+  down: boolean;
+}
+
+export type PlaceItemId = "move-up" | "move-down";
+
+function placeItems(place: Place): ActionItem<PlaceItemId>[] {
+  const items: ActionItem<PlaceItemId>[] = [];
+  if (place.up) items.push({ id: "move-up", label: "Move up" });
+  if (place.down) items.push({ id: "move-down", label: "Move down" });
+  return items;
+}
+
 export type TopicItemId =
+  | PlaceItemId
   | "rename-topic"
   | "toggle-unread"
   | "move-topic"
@@ -29,8 +45,9 @@ export type TopicItemId =
 export function topicItems(topic: {
   /** What marking it would do, and to how many tabs. Nothing with none. */
   toggle: { unread: boolean; count: number };
+  place: Place;
 }): ActionItem<TopicItemId>[][] {
-  const { toggle } = topic;
+  const { toggle, place } = topic;
   const organize: ActionItem<TopicItemId>[] = [{ id: "rename-topic", label: "Rename", key: "sidebar.rename" }];
   if (toggle.count > 0) {
     const state = toggle.unread ? "unread" : "read";
@@ -39,6 +56,7 @@ export function topicItems(topic: {
   organize.push({ id: "move-topic", label: "Move to another folder" });
   return [
     organize,
+    placeItems(place),
     [
       { id: "open-workspace", label: "Open its workspace" },
       { id: "import-conversation", label: "Import a conversation" },
@@ -47,15 +65,22 @@ export function topicItems(topic: {
   ];
 }
 
-export type WorkspaceItemId = "new-topic" | "close-workspace";
+export type WorkspaceItemId = PlaceItemId | "new-topic" | "close-workspace";
 
 /** What a workspace on a reachable device offers, wherever it's shown: its sidebar row, its
  * page and its row on the device's page. Closing comes last and on its own, like archiving. */
-export function workspaceItems(): ActionItem<WorkspaceItemId>[][] {
+export function workspaceItems(place: Place): ActionItem<WorkspaceItemId>[][] {
   return [
     [{ id: "new-topic", label: "New topic", key: "sidebar.add" }],
+    placeItems(place),
     [{ id: "close-workspace", label: "Close workspace", key: "sidebar.archive" }],
   ];
+}
+
+/** What a device's sidebar row offers. Its order is this app's own, so it moves even while the
+ * device is away. */
+export function deviceItems(place: Place): ActionItem<PlaceItemId>[][] {
+  return [placeItems(place)];
 }
 
 export type AppItemId =

@@ -113,7 +113,7 @@ export function focusPane() {
     const target =
       document.querySelector<HTMLElement>(".pane.blank .composer textarea") ??
       document.querySelector<HTMLElement>(
-        ".import-search, .new-tab-kind:not(:disabled), .log, .terminal-host, .diff-body, .task-body, .workspace-page",
+        ".import-search, .new-tab-kind:not(:disabled), .log, .terminal-host, .diff-body, .task-body, .page",
       );
     if (target) target.focus();
     else if (document.activeElement instanceof HTMLElement) document.activeElement.blur();

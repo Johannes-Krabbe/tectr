@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { type Device, request } from "./engine";
 import { cloneProgress, homeShort, isOnline } from "./model";
+import { PageHead } from "./ui/Rows";
 
 /** The folder name git gives a clone of `url`, for before the daemon has said where it goes. */
 const nameOf = (url: string) =>
@@ -53,17 +54,10 @@ export function ClonePage({
   };
 
   return (
-    <div className="pane settings workspace-page" tabIndex={-1}>
-      <div className="settings-in workspace-in">
-        <header className="workspace-head">
-          <div className="workspace-heading">
-            <h1 className="workspace-title">{name}</h1>
-            <p className="workspace-sub">
-              <span className="code">{clone ? homeShort(clone.path) : url}</span>
-            </p>
-          </div>
-        </header>
-        <section className="workspace-section clone-status">
+    <div className="pane page" tabIndex={-1}>
+      <div className="page-in">
+        <PageHead title={name} sub={<span className="code">{clone ? homeShort(clone.path) : url}</span>} />
+        <section className="clone-status">
           {progress.failed ? (
             <>
               <p className="error">{clone?.error}</p>

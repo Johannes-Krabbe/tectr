@@ -160,7 +160,8 @@ export function TabKinds({
   latest.current = { rows, disabled, onChoose, onCancel };
 
   useEffect(() => {
-    if (!autoFocus) return;
+    // Shown by the sidebar's keys landing on a Create a topic row, the keyboard stays there.
+    if (!autoFocus || document.activeElement?.closest(".side")) return;
     list.current?.querySelector<HTMLElement>("button:not(:disabled)")?.focus();
   }, []);
 

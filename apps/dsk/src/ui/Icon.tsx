@@ -8,6 +8,7 @@ import {
   Clock,
   Copy,
   Ellipsis,
+  Folder,
   GitFork,
   GitCompare,
   History,
@@ -49,6 +50,7 @@ const ICONS = {
   terminal: { glyph: SquareTerminal },
   unfold: { glyph: ChevronRight },
   viewed: { glyph: Check },
+  workspace: { glyph: Folder },
 } satisfies Record<string, { glyph: LucideIcon; filled?: boolean }>;
 
 export type IconName = keyof typeof ICONS;

@@ -4,6 +4,7 @@ import { type Device, errorText, request, type Topic } from "./engine";
 import { diffDefaultScope } from "./keybinds";
 import { isOnline } from "./model";
 import { startAgent, type TabChoice, TabKinds } from "./NewTab";
+import { Icon } from "./ui/Icon";
 import { Choice, Picker } from "./ui/Picker";
 
 type Place = "worktree" | "root";
@@ -134,17 +135,15 @@ export function NewTopic({
   };
 
   return (
-    <>
-      <header className="head">
-        <div className="crumb">New topic</div>
-      </header>
-      <div className="pane create">
-        <div className="new-topic">
+    <div className="pane create new-topic-pane">
+      <div className="new-topic">
+        <div className="new-topic-head">
+          <h1 className="new-topic-title">New topic</h1>
           <div className="create-selects">
             <Picker
               {...control("workspace")}
               label="Workspace"
-              className="button"
+              className="picker create-pick"
               value={placeOf(machineId, workspaceId)}
               onChange={(value) => {
                 const chosen = choices.find((c) => c.value === value);
@@ -152,10 +151,10 @@ export function NewTopic({
               }}
               trigger={
                 <>
-                  <span>{workspace?.name ?? "Choose a workspace"}</span>
-                  {device?.state && (
-                    <span className="create-device">{device.state.machine.name}</span>
-                  )}
+                  <Icon name="workspace" />
+                  <span className="create-pick-name">{workspace?.name ?? "Choose a workspace"}</span>
+                  {device?.state && <span className="create-device">{device.state.machine.name}</span>}
+                  <Icon name="fold" />
                 </>
               }
             >
@@ -163,9 +162,7 @@ export function NewTopic({
                 .filter((d) => d.state?.workspaces.length)
                 .map((d) => (
                   <Select.Group key={d.url}>
-                    <Select.GroupLabel className="select-device">
-                      {d.state!.machine.name}
-                    </Select.GroupLabel>
+                    <Select.GroupLabel className="select-device">{d.state!.machine.name}</Select.GroupLabel>
                     {d.state!.workspaces.map((w) => (
                       <Choice
                         key={w.id}
@@ -181,29 +178,33 @@ export function NewTopic({
             <Picker
               {...control("place")}
               label="Where to work"
-              className="button"
+              className="picker create-pick"
               value={place}
               onChange={(value) => onAtRoot(value === "root")}
-              trigger={<span>{PLACE_LABEL[place]}</span>}
+              trigger={
+                <>
+                  <Icon name="branch" />
+                  <span className="create-pick-name">{PLACE_LABEL[place]}</span>
+                  <Icon name="fold" />
+                </>
+              }
             >
               {PLACES.map((option) => (
                 <Choice key={option} value={option} label={PLACE_LABEL[option]} />
               ))}
             </Picker>
           </div>
-          <TabKinds
-            providers={device?.state?.providers ?? []}
-            disabled={!online || workspace === undefined}
-            autoFocus
-            onChoose={(choice) => void choose(choice)}
-            onCancel={onCancel}
-          />
-          {device?.state && !online && (
-            <p className="error">{device.state.machine.name} is offline</p>
-          )}
-          {error && <p className="error">{error}</p>}
         </div>
+        <TabKinds
+          providers={device?.state?.providers ?? []}
+          disabled={!online || workspace === undefined}
+          autoFocus
+          onChoose={(choice) => void choose(choice)}
+          onCancel={onCancel}
+        />
+        {device?.state && !online && <p className="error new-topic-error">{device.state.machine.name} is offline</p>}
+        {error && <p className="error new-topic-error">{error}</p>}
       </div>
-    </>
+    </div>
   );
 }

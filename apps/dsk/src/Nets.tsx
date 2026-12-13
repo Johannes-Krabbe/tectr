@@ -111,13 +111,14 @@ export function NetSettings({
           <SettingsGroupBox
             key={net.id}
             title={`Net on ${net.domain}`}
+            count={net.members.length}
             actions={
               <button className="button primary" disabled={!add} onClick={add}>
                 Add a device
               </button>
             }
           >
-            {net.machine && problem && <p className="settings-note">Members can't reach this machine: {problem}</p>}
+            {net.machine && problem && <p className="error page-error">Members can't reach this machine: {problem}</p>}
             {net.members.map((member) => {
               const self = member.key === net.key;
               const device = member.address === undefined ? undefined : memberDevice(devices, net, member);

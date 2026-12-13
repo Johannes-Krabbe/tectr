@@ -45,6 +45,7 @@ mod config;
 mod import;
 mod mcp;
 mod membership;
+mod order;
 mod workspaces;
 
 pub(crate) use membership::JOIN_WAIT;
@@ -392,6 +393,10 @@ impl Core {
                 force,
             } => self.close_workspace(&workspace_id, force),
             Command::OpenWorkspace { workspace_id } => self.open_workspace(&workspace_id),
+            Command::ReorderWorkspace {
+                workspace_id,
+                index,
+            } => self.reorder_workspace(&workspace_id, index),
             Command::ListClosedWorkspaces => self.closed_workspaces(),
             Command::RemoveWorkspace {
                 workspace_id,
@@ -411,6 +416,7 @@ impl Core {
                     .await
             }
             Command::RenameTopic { topic_id, name } => self.rename_topic(&topic_id, &name),
+            Command::ReorderTopic { topic_id, index } => self.reorder_topic(&topic_id, index),
             Command::ArchiveTopic { topic_id, force } => self.archive_topic(&topic_id, force).await,
             Command::RestoreTopic { topic_id } => self.restore_topic(&topic_id).await,
             Command::ListArchivedTopics => {
@@ -754,6 +760,7 @@ impl Core {
         inner.emit(StateChange::TopicAdded {
             workspace_id: workspace_id.clone(),
             topic: topic.clone(),
+            at: None,
         });
         Ok(CommandOutput::Topic {
             workspace_id: workspace_id.clone(),
@@ -976,6 +983,7 @@ impl Core {
         }
 
         let mut inner = self.lock();
+        let at = inner.store.topic_position(topic_id).map_err(internal)?;
         inner.store.restore_topic(topic_id).map_err(internal)?;
         // Archiving stopped its agents, and one stopped on its way out may not have said so.
         for session in &mut topic.sessions {
@@ -991,6 +999,7 @@ impl Core {
         inner.emit(StateChange::TopicAdded {
             workspace_id: workspace_id.clone(),
             topic: topic.clone(),
+            at: Some(at),
         });
         for (session_id, commands) in commands {
             inner.emit(StateChange::CommandsChanged {

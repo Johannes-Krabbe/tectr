@@ -84,7 +84,15 @@ import {
   topicTabs,
   type View,
 } from "./navigation";
-import { appItems, type Runnable, topicItems, withRuns, workspaceItems } from "./menus";
+import {
+  appItems,
+  deviceItems,
+  type Runnable,
+  topicItems,
+  withRuns,
+  workspaceItems,
+} from "./menus";
+import { useSidebarOrder } from "./useSidebarOrder";
 import { DiffPane, forgetDiffView } from "./DiffPane";
 import { TaskPane } from "./TaskPane";
 import { NEW_TAB_STATE, NewTab, type NewTabState, startAgent, type TabChoice } from "./NewTab";
@@ -165,7 +173,8 @@ const isActive = (session: Session) =>
   session.status === "waiting_for_you";
 
 export function App() {
-  const devices = useDevices();
+  const order = useSidebarOrder(useDevices());
+  const { devices } = order;
   const nets = useNets();
   // Rendering again when the settings change is what updates every key shown below.
   const settings = useSettings();
@@ -838,11 +847,35 @@ export function App() {
     const device = devices.find((d) => d.state?.machine.id === machineId);
     const workspace = device?.state?.workspaces.find((w) => w.id === workspaceId);
     if (!device || !workspace || !isOnline(device)) return [];
-    return withRuns(workspaceItems(), {
+    const workspaces = device.state?.workspaces ?? [];
+    const index = workspaces.indexOf(workspace);
+    const place = (to: number) => () => moveWorkspaceTo(machineId, workspace.id, to);
+    return withRuns(workspaceItems({ up: index > 0, down: index < workspaces.length - 1 }), {
       "new-topic": () => createTopicIn(device, workspace),
+      "move-up": place(index - 1),
+      "move-down": place(index + 1),
       "close-workspace": () => closeWorkspace(machineId, workspace),
     });
   };
+
+  /** What a device's sidebar row offers. */
+  const deviceMenu = (url: string): MenuGroups => {
+    const index = devices.findIndex((device) => device.url === url);
+    if (index < 0) return [];
+    const place = (to: number) => () => order.moveDevice(url, to);
+    return asMenu(
+      withRuns(deviceItems({ up: index > 0, down: index < devices.length - 1 }), {
+        "move-up": place(index - 1),
+        "move-down": place(index + 1),
+      }),
+    );
+  };
+
+  const moveTopicTo = (machineId: string, workspaceId: string, topicId: string, index: number) =>
+    void order.moveTopic(machineId, workspaceId, topicId, index).catch(reportFailure);
+
+  const moveWorkspaceTo = (machineId: string, workspaceId: string, index: number) =>
+    void order.moveWorkspace(machineId, workspaceId, index).catch(reportFailure);
 
   const moveToFolder = (target: TopicEntry, choice: MoveChoice) => {
     if (!isOnline(target.device)) return;
@@ -872,12 +905,21 @@ export function App() {
   const topicActions = (target: TopicEntry): Runnable[][] => {
     if (!isOnline(target.device)) return [];
     const toggle = unreadToggle(target.topic);
+    const { topics: siblings } = target.workspace;
+    const index = siblings.indexOf(target.topic);
+    const place = (to: number) => () =>
+      moveTopicTo(target.machineId, target.workspace.id, target.topic.id, to);
     const groups = withRuns(
-      topicItems({ toggle: { unread: toggle.unread, count: toggle.sessions.length } }),
+      topicItems({
+        toggle: { unread: toggle.unread, count: toggle.sessions.length },
+        place: { up: index > 0, down: index < siblings.length - 1 },
+      }),
       {
         "rename-topic": () => renameTopic(target),
         "toggle-unread": () => toggleUnread(target),
         "move-topic": () => {},
+        "move-up": place(index - 1),
+        "move-down": place(index + 1),
         "open-workspace": () => openWorkspace(target),
         "import-conversation": () => openImport(target),
         "archive-topic": () => archiveTopic(target),
@@ -1135,10 +1177,16 @@ export function App() {
         appMenu={asMenu(appActions())}
         topicMenu={topicMenu}
         workspaceMenu={workspaceMenu}
+        deviceMenu={deviceMenu}
         onAddWorkspace={addWorkspaceOn}
         onNewTopic={createTopicIn}
+        onMoveDevice={order.moveDevice}
+        onMoveWorkspace={moveWorkspaceTo}
+        onMoveTopic={moveTopicTo}
       />
-      <main className="main">
+      {/* The new topic screen has nothing of a topic's to frame yet, so the panel steps aside and
+          the screen sits on the window's background beside the sidebar. */}
+      <main className={view?.kind === "new_topic" ? "main bare" : "main"}>
         <ConfigProblems problems={settings?.problems ?? []} onOpen={showConfig} />
         {view?.kind === "new_topic" ? (
           <NewTopic

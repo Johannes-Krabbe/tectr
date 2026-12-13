@@ -554,55 +554,45 @@ export function McpSettings({ device }: { device: Device }) {
 
   return (
     <>
-      {importError && <p className="error settings-problem">{importError}</p>}
       <SettingsGroupBox
-          title="MCP servers"
-          actions={
-            <>
-              {/* With nothing set up yet, bringing over what the agents already had is the first step. */}
-              <button
-                className={`button ${servers.length === 0 ? "primary" : ""}`}
-                disabled={!online || importing}
-                onClick={() => void runImport()}
-              >
-                {importing ? "Importing" : "Import"}
-              </button>
-              <button
-                className={`button ${servers.length === 0 ? "" : "primary"}`}
-                disabled={!online}
-                onClick={add}
-              >
-                Add
-              </button>
-            </>
-          }
-        >
-          <p className="settings-note">
-            Workspaces choose which of these their agents get, and with which profile, on their
-            own page.
-          </p>
-          {online && servers.length === 0 && <p className="settings-note">No servers yet</p>}
-          <RightClickMenu render={<div className="settings-rows" />} groupsAt={groupsAt}>
-            {serverRows.map(row)}
-          </RightClickMenu>
-        </SettingsGroupBox>
-        <SettingsGroupBox
-          title="Connectors"
-          actions={
+        title="MCP servers"
+        count={servers.length}
+        actions={
+          <>
+            {/* With nothing set up yet, bringing over what the agents already had is the first step. */}
             <button
-              className={`button ${connected.length === 0 ? "primary" : ""}`}
-              disabled={!online || refreshing}
-              onClick={() => void runRefresh()}
+              className={`button ${servers.length === 0 ? "primary" : ""}`}
+              disabled={!online || importing}
+              onClick={() => void runImport()}
             >
-              {refreshing ? "Refreshing" : "Refresh"}
+              {importing ? "Importing" : "Import"}
             </button>
-          }
-        >
-          {online && connected.length === 0 && <p className="settings-note">No connectors yet</p>}
-          <RightClickMenu render={<div className="settings-rows" />} groupsAt={groupsAt}>
-            {connectorRows.map(row)}
-          </RightClickMenu>
-        </SettingsGroupBox>
+            <button className="button" disabled={!online} onClick={add}>
+              Add
+            </button>
+          </>
+        }
+      >
+        {importError && <p className="error page-error">{importError}</p>}
+        {online && servers.length === 0 && <p className="settings-note">No servers yet</p>}
+        <RightClickMenu render={<div className="settings-rows" />} groupsAt={groupsAt}>
+          {serverRows.map(row)}
+        </RightClickMenu>
+      </SettingsGroupBox>
+      <SettingsGroupBox
+        title="Connectors"
+        count={connected.length}
+        actions={
+          <button className="button" disabled={!online || refreshing} onClick={() => void runRefresh()}>
+            {refreshing ? "Refreshing" : "Refresh"}
+          </button>
+        }
+      >
+        {online && connected.length === 0 && <p className="settings-note">No connectors yet</p>}
+        <RightClickMenu render={<div className="settings-rows" />} groupsAt={groupsAt}>
+          {connectorRows.map(row)}
+        </RightClickMenu>
+      </SettingsGroupBox>
       {form?.kind === "edit" && machineId && (
         <McpServerSheet
           machineId={machineId}

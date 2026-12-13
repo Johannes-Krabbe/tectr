@@ -10,7 +10,7 @@ const CUSTOM = "custom";
 const STOP = "stop";
 
 /** Keeps a device awake for a while: a dropdown of times, how long is left, and a box for a
- * time of one's own. Settings has it in a row, and the device's page next to its status. */
+ * time of one's own. The device's page has it in a row of its settings. */
 export function KeepAwakeFor({
   device,
   label = "Keep awake for a while",

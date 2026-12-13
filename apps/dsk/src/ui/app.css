@@ -257,6 +257,22 @@ button.row:hover { background: var(--color-surface-raised); }
 /* The list has the keyboard. */
 .side .row:focus-visible { background: var(--color-accent-tint); }
 
+/* A device, workspace or topic being dragged into a new order rides above the others, which
+   slide aside to make room. It's opaque, since it passes over them. */
+.tree.drag-active { cursor: grabbing; }
+.tree.drag-active [data-drag] { transition: transform var(--motion-fast) ease-out; }
+.tree.drag-active [data-drag].dragging {
+  position: relative;
+  z-index: 1;
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-raised);
+  box-shadow: var(--shadow-panel);
+  transition: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .tree.drag-active [data-drag] { transition: none; }
+}
+
 .add,
 .icon-button {
   flex: none;
@@ -298,6 +314,33 @@ button.row:hover { background: var(--color-surface-raised); }
   box-shadow:
     0 1px 3px var(--color-shadow-panel),
     var(--shadow-panel);
+}
+
+/* A screen with nothing to frame, like a new topic: the panel fades away and the background
+   runs from the sidebar to the window's edge. Fills on it shade with the text color, as in the
+   sidebar, since the theme's opaque ones would sit on the gradient as gray patches. */
+.main {
+  transition:
+    background-color var(--motion-fade) ease,
+    border-color var(--motion-fade) ease,
+    box-shadow var(--motion-fade) ease;
+}
+
+.main.bare {
+  --bare-hover: color-mix(in oklab, var(--color-text-primary) 6%, transparent);
+  --bare-current: color-mix(in oklab, var(--color-text-primary) 9%, transparent);
+  background-color: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.main.bare .kbd { background: var(--bare-hover); }
+.main.bare .picker:is(:hover:not(:disabled), [data-popup-open]) { background: var(--bare-hover); }
+.main.bare .new-tab-kind:is(:hover:not(:disabled), :focus) { background: var(--bare-current); }
+.main.bare .new-tab-kind:focus .kbd { background: var(--bare-current); }
+
+@media (prefers-reduced-motion: reduce) {
+  .main { transition: none; }
 }
 
 .head {
@@ -2157,60 +2200,156 @@ button.activity-line:hover { color: var(--color-text-secondary); }
   font: var(--text-meta);
 }
 
-/* Settings */
-.settings {
-  padding: var(--space-xl);
+/* Pages of rows: a device's, a workspace's, a clone's. One column as wide as reads well, every
+   section under the same ruled heading with the same room between them, and text inset to the
+   rows' own padding so names, notes and headings start on one line. Quiet until it has the
+   keyboard: the selection only shows while it does, and a row's controls only on the row in use. */
+.page {
+  padding: var(--space-2xl) var(--space-xl) calc(2 * var(--space-2xl));
   overflow-y: auto;
   /* Pages that scroll and pages that don't keep the same width. */
   scrollbar-gutter: stable;
 }
 
-.settings-in {
+.page:focus { outline: 0; }
+
+.page-in {
   display: flex;
   flex-direction: column;
-  gap: var(--space-xs);
+  gap: var(--space-2xl);
   width: 100%;
   max-width: 720px;
   align-self: center;
 }
 
-.settings-note {
+.page-head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-sm);
+  padding: 0 var(--space-sm);
+}
+
+.page-heading {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-xs);
+  min-width: 0;
+}
+
+.page-title {
+  overflow: hidden;
+  font: var(--text-title);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* What it is in a line of facts, the first ones kept whole and a long path cut at the end. */
+.page-sub {
+  display: flex;
+  align-items: center;
+  gap: var(--space-md);
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-text-tertiary);
+  font: var(--text-meta);
+  white-space: nowrap;
+}
+
+.page-sub > * { flex: none; }
+
+.page-sub .code {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font: var(--text-code-small);
+  text-overflow: ellipsis;
+}
+
+.page-sub .alert { color: var(--color-status-waiting); }
+
+.page-status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+  color: var(--color-text-secondary);
+}
+
+.page-section {
+  display: flex;
+  flex-direction: column;
+}
+
+.page-section-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  height: var(--size-row);
+  margin-bottom: var(--space-xs);
+  padding: 0 var(--space-sm);
+  border-bottom: 1px solid var(--color-line-subtle);
+}
+
+.page-section-title {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-text-secondary);
+  font: var(--text-label);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.page-count {
   color: var(--color-text-tertiary);
   font: var(--text-meta);
 }
 
-.settings-file {
-  overflow-wrap: anywhere;
-  user-select: text;
-  -webkit-user-select: text;
-}
-
-.settings-problem { white-space: pre-wrap; }
-
-.settings-group {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-xs);
-  margin-top: var(--space-xl);
-}
-
-.settings-group:first-child { margin-top: 0; }
-
-.settings-group-title { font: var(--text-label); }
-
-.settings-group-head {
-  display: flex;
+.page-section-actions {
+  display: inline-flex;
+  flex: none;
   align-items: center;
-  gap: var(--space-xs);
+  gap: var(--space-2xs);
+  margin-left: auto;
 }
 
-.settings-group-head .settings-group-title { flex: 1; min-width: 0; }
+/* What applies to a whole section is quiet text by its heading, so a page of five sections
+   doesn't carry a row of solid buttons each. The step it usually needs next keeps the accent. */
+.page-section-actions .button {
+  height: calc(22 * var(--unit));
+  padding: 0 var(--space-sm);
+  border-radius: var(--radius-xs);
+  background: none;
+  color: var(--color-text-secondary);
+  font: var(--text-meta);
+}
+
+.page-section-actions .button:hover:not(:disabled) {
+  background: var(--color-surface-control-hover);
+  color: var(--color-text-primary);
+}
+
+.page-section-actions .button.primary { color: var(--color-accent-text); }
+.page-section-actions .button.primary:hover:not(:disabled) {
+  background: var(--color-accent-tint);
+  color: var(--color-accent-text);
+}
 
 /* A settings row is a form row: what it is, then the controls that change it, in place. */
 .settings-rows {
   display: flex;
   flex-direction: column;
-  margin-top: var(--space-xs);
+}
+
+.settings-note {
+  padding: var(--space-xs) var(--space-sm);
+  color: var(--color-text-tertiary);
+  font: var(--text-meta);
+}
+
+.page-error {
+  padding: var(--space-xs) var(--space-sm);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 
 .setting {
@@ -2446,14 +2585,31 @@ button.setting-line .name {
   padding: var(--space-xl);
 }
 
-/* The new topic screen: where the topic goes above the list of what its first tab is. */
+/* The new topic screen: what it is and where the topic goes, then the list of what its first
+   tab is. A little above the middle, where the eye lands. The title, the pickers' icons and the
+   list's icons all start at the rows' inset, so the screen reads down one edge. */
+.new-topic-pane { padding-bottom: 12vh; }
+
 .new-topic {
   display: flex;
   flex-direction: column;
-  gap: var(--space-md);
+  gap: var(--space-lg);
   width: 100%;
   max-width: 360px;
 }
+
+.new-topic-head {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+
+.new-topic-title {
+  padding: 0 var(--space-sm);
+  font: var(--text-title);
+}
+
+.new-topic-error { padding: 0 var(--space-sm); }
 
 /* A new tab's import page: a search over conversations, from the top of the pane down. */
 .import {
@@ -2507,10 +2663,38 @@ button.setting-line .name {
 .create-selects {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--space-sm);
+  gap: var(--space-2xs);
 }
 
-.create-device { color: var(--color-text-tertiary); }
+/* Where the topic goes, as quiet dropdowns read like a line: the workspace and its device, then
+   the worktree or the repo root. */
+.picker.create-pick {
+  height: calc(26 * var(--unit));
+  max-width: 100%;
+  padding: 0 var(--space-sm);
+  gap: var(--space-xs);
+  font: var(--text-label);
+}
+
+.picker.create-pick svg {
+  flex: none;
+  color: var(--color-text-tertiary);
+}
+
+.picker.create-pick svg:last-child {
+  width: calc(12 * var(--unit));
+  height: calc(12 * var(--unit));
+}
+
+.create-pick-name {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-text-primary);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.create-device { color: var(--color-text-tertiary); white-space: nowrap; }
 
 /* A short list, so it sits where the eye already is instead of spanning the pane. */
 .new-tab {
@@ -3010,128 +3194,41 @@ textarea.sheet-input {
 
 .list-choice[data-highlighted] .kbd { background: var(--color-surface-control-hover); }
 
-/* A workspace's page: its topics and its MCP servers. Quiet until it has the keyboard: the
-   selection only shows while it does, and a row's controls only on the row in use. */
-.workspace-page { padding-top: var(--space-2xl); }
-.workspace-page:focus { outline: 0; }
-
-.workspace-in { gap: var(--space-2xl); }
-
-.workspace-head {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--space-sm);
-  padding: 0 var(--space-sm);
-}
-
-.workspace-heading {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: var(--space-xs);
-  min-width: 0;
-}
-
-.workspace-title {
-  overflow: hidden;
-  font: var(--text-title);
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
-.workspace-sub {
-  display: flex;
-  gap: var(--space-md);
-  min-width: 0;
-  color: var(--color-text-tertiary);
-  font: var(--text-meta);
-}
-
-.workspace-sub .code {
-  min-width: 0;
-  overflow: hidden;
-  font: var(--text-code-small);
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
-.workspace-section {
-  display: flex;
-  flex-direction: column;
-}
-
-.workspace-section-head {
-  display: flex;
-  align-items: center;
-  gap: var(--space-sm);
-  height: var(--size-row);
-  padding: 0 var(--space-sm);
-  border-bottom: 1px solid var(--color-line-subtle);
-  margin-bottom: var(--space-xs);
-}
-
-.workspace-section-title {
-  color: var(--color-text-secondary);
-  font: var(--text-label);
-}
-
-.workspace-count {
-  color: var(--color-text-tertiary);
-  font: var(--text-meta);
-}
-
-.workspace-section-head .icon-button { margin-left: auto; }
-
 /* What an empty section offers, drawn like a row that hasn't happened yet. */
-.workspace-empty { color: var(--color-text-tertiary); }
-.workspace-empty svg {
+.page-add { color: var(--color-text-tertiary); }
+.page-add svg {
   flex: none;
   width: calc(14 * var(--unit));
   height: calc(14 * var(--unit));
 }
 
 /* Opens what's under a list in place, like archived topics or the library's servers. Quiet,
-   because it's what's left over rather than what the section is about. */
-.workspace-disclosure {
+   because it's what's left over rather than what the section is about. As tall as a row and
+   inset like one, so it lines up with the list it belongs to. */
+.page-disclosure {
   display: inline-flex;
   align-items: center;
   gap: var(--space-xs);
   align-self: flex-start;
-  margin: var(--space-xs) 0 0;
-  padding: var(--space-2xs) var(--space-sm);
+  height: calc(24 * var(--unit));
+  margin-top: var(--space-2xs);
+  padding: 0 var(--space-sm) 0 var(--space-xs);
   border-radius: var(--radius-sm);
   color: var(--color-text-tertiary);
   font: var(--text-meta);
 }
 
-.workspace-disclosure:enabled:hover,
-.workspace-disclosure:focus-visible { color: var(--color-text-secondary); }
+.page-disclosure:enabled:hover,
+.page-disclosure:focus-visible { color: var(--color-text-secondary); }
 
-.workspace-disclosure svg {
+.page-disclosure svg {
   flex: none;
   width: calc(12 * var(--unit));
   height: calc(12 * var(--unit));
 }
 
-.workspace-library { margin-top: 0; }
-
-/* A device's page: keeping it awake sits by its name, and each workspace's menu at the end of
-   its row, showing only on the row in use like a settings row's. */
-.device-awake {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: var(--space-sm);
-  color: var(--color-text-tertiary);
-  font: var(--text-meta);
-}
-
-.device-awake .picker svg {
-  width: calc(12 * var(--unit));
-  height: calc(12 * var(--unit));
-  color: var(--color-text-tertiary);
-}
-
+/* A device's page: each workspace's menu at the end of its row, showing only on the row in use
+   like a settings row's. */
 .device-workspace {
   display: flex;
   align-items: center;
@@ -3146,7 +3243,7 @@ textarea.sheet-input {
 
 .device-workspace button.setting-line .name { flex: 0 1 auto; }
 
-.device-path {
+.page-path {
   flex: 1;
   min-width: 0;
   overflow: hidden;
@@ -3159,7 +3256,7 @@ textarea.sheet-input {
 .device-row-menu {
   display: inline-flex;
   flex: none;
-  padding-right: var(--space-2xs);
+  padding-right: var(--space-sm);
   opacity: 0;
 }
 
@@ -3167,12 +3264,12 @@ textarea.sheet-input {
 .device-workspace:focus-within .device-row-menu,
 .device-row-menu:has([data-popup-open]) { opacity: 1; }
 
-.workspace-note { padding: var(--space-xs) var(--space-sm); }
-
 /* A workspace being cloned: git's progress through its current phase, or why it failed. */
 .clone-status {
+  display: flex;
+  flex-direction: column;
   gap: var(--space-sm);
-  padding: var(--space-sm);
+  padding: 0 var(--space-sm);
 }
 
 .clone-bar {
@@ -3190,11 +3287,6 @@ textarea.sheet-input {
 .clone-actions {
   display: flex;
   gap: var(--space-sm);
-}
-
-.workspace-error {
-  padding: var(--space-xs) var(--space-sm);
-  font: var(--text-meta);
 }
 
 .switch {

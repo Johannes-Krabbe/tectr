@@ -2027,6 +2027,109 @@ async fn a_new_topic_never_reuses_a_number_still_in_the_list() {
     daemon.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn workspaces_and_topics_keep_the_order_they_are_put_in() {
+    let fixture = Fixture::new();
+    let daemon = fixture.daemon("d").await;
+    let port = daemon.addr().port();
+    let machine = daemon.machine_id().clone();
+    let engine = connect(&daemon).await;
+
+    let a = add_workspace(&engine, &machine, &fixture.repo).await;
+    let mut created = vec![];
+    for name in ["b", "c"] {
+        let command = Command::CreateWorkspace {
+            path: fixture.root.join(name).display().to_string(),
+        };
+        match engine.request(&machine, command).await.unwrap() {
+            CommandOutput::Workspace { workspace } => created.push(workspace),
+            other => panic!("unexpected output {other:?}"),
+        }
+    }
+    let [b, c] = <[Workspace; 2]>::try_from(created).unwrap();
+    let place = |workspace: &Workspace, index| Command::ReorderWorkspace {
+        workspace_id: workspace.id.clone(),
+        index,
+    };
+    let workspace_order = |engine: &Engine| -> Vec<String> {
+        state_of(engine)
+            .workspaces
+            .iter()
+            .map(|w| w.name.clone())
+            .collect()
+    };
+    engine.request(&machine, place(&c, 0)).await.unwrap();
+    assert_eq!(workspace_order(&engine), ["c", "my repo", "b"]);
+
+    // A closed one keeps its place among the others and opens there again.
+    let close = Command::CloseWorkspace {
+        workspace_id: a.id.clone(),
+        force: false,
+    };
+    engine.request(&machine, close).await.unwrap();
+    engine.request(&machine, place(&b, 0)).await.unwrap();
+    let open = Command::OpenWorkspace {
+        workspace_id: a.id.clone(),
+    };
+    engine.request(&machine, open).await.unwrap();
+    assert_eq!(workspace_order(&engine), ["b", "my repo", "c"]);
+
+    let topics: Vec<Topic> = [
+        add_unnamed_topic(&engine, &machine, &fixture.repo).await,
+        add_unnamed_topic(&engine, &machine, &fixture.repo).await,
+        add_unnamed_topic(&engine, &machine, &fixture.repo).await,
+    ]
+    .into();
+    let topic_order = |engine: &Engine| -> Vec<String> {
+        state_of(engine)
+            .workspace(&a.id)
+            .unwrap()
+            .topics
+            .iter()
+            .map(|t| t.name.clone())
+            .collect()
+    };
+    let place = |topic: &Topic, index| Command::ReorderTopic {
+        topic_id: topic.id.clone(),
+        index,
+    };
+    // Past the end is last.
+    engine
+        .request(&machine, place(&topics[0], 9))
+        .await
+        .unwrap();
+    assert_eq!(topic_order(&engine), ["Topic #2", "Topic #3", "Topic #1"]);
+
+    // A restored one keeps its place among the others.
+    engine
+        .request(&machine, archive_topic(&topics[2], true))
+        .await
+        .unwrap();
+    engine
+        .request(&machine, place(&topics[1], 1))
+        .await
+        .unwrap();
+    engine
+        .request(&machine, restore_topic(&topics[2]))
+        .await
+        .unwrap();
+    assert_eq!(topic_order(&engine), ["Topic #1", "Topic #3", "Topic #2"]);
+
+    let missing = Command::ReorderTopic {
+        topic_id: "missing".into(),
+        index: 0,
+    };
+    let error = engine.request(&machine, missing).await.unwrap_err();
+    assert!(matches!(error, EngineError::Command(e) if e.code == ErrorCode::NotFound));
+
+    daemon.shutdown().await;
+    let daemon = Daemon::start(fixture.config("d", port)).await.unwrap();
+    let engine = connect(&daemon).await;
+    assert_eq!(workspace_order(&engine), ["b", "my repo", "c"]);
+    assert_eq!(topic_order(&engine), ["Topic #1", "Topic #3", "Topic #2"]);
+    daemon.shutdown().await;
+}
+
 fn branches(repo: &Path) -> String {
     run_git(repo, &["branch", "--format=%(refname:short)"])
 }

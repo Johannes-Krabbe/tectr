@@ -1,4 +1,4 @@
-import type { KeyboardEvent } from "react";
+import { type KeyboardEvent, useRef } from "react";
 import type { Device, Workspace } from "./engine";
 import type { View } from "./navigation";
 import { act, titled } from "./keybinds";
@@ -14,6 +14,7 @@ import { Icon } from "./ui/Icon";
 import { type MenuGroups, RightClickMenu } from "./ui/Menu";
 import { StatusIcon } from "./ui/StatusIcon";
 import { useNow } from "./ui/useNow";
+import { type Drop, useRowDrag } from "./useRowDrag";
 
 interface Props {
   devices: Device[];
@@ -26,15 +27,25 @@ interface Props {
   topicMenu: (machineId: string, topicId: string) => MenuGroups;
   /** What a right click on a workspace offers. */
   workspaceMenu: (machineId: string, workspaceId: string) => MenuGroups;
+  /** What a right click on a device offers. */
+  deviceMenu: (url: string) => MenuGroups;
   onAddWorkspace: (device: Device) => void;
   onNewTopic: (device: Device, workspace: Workspace) => void;
+  /** Dragging puts a device, workspace or topic at `index` among its others, counted without
+   * it. Workspaces stay on their device and topics in their workspace. */
+  onMoveDevice: (url: string, index: number) => void;
+  onMoveWorkspace: (machineId: string, workspaceId: string, index: number) => void;
+  onMoveTopic: (machineId: string, workspaceId: string, topicId: string, index: number) => void;
 }
 
 /** The view a row shows as soon as the keyboard reaches it. */
 function viewOf(row: HTMLElement): View | null {
-  const { machine, topic, workspace, clone } = row.dataset;
+  const { machine, topic, workspace, clone, newTopic } = row.dataset;
   if (!machine) return null;
   if (topic) return { kind: "topic", machineId: machine, topicId: topic };
+  // An empty workspace's Create a topic row shows the screen it opens, so Enter only takes the
+  // keyboard there.
+  if (newTopic) return { kind: "new_topic", machineId: machine, workspaceId: newTopic };
   if (workspace) return { kind: "workspace", machineId: machine, workspaceId: workspace };
   if (clone) return { kind: "clone", machineId: machine, url: clone };
   return row.matches(".device") ? { kind: "device", machineId: machine } : null;
@@ -95,19 +106,52 @@ export function Sidebar({
   appMenu,
   topicMenu,
   workspaceMenu,
+  deviceMenu,
   onAddWorkspace,
   onNewTopic,
+  onMoveDevice,
+  onMoveWorkspace,
+  onMoveTopic,
 }: Props) {
   const now = useNow(devices.some((device) => device.state?.awake_until_ms !== undefined));
+  const aside = useRef<HTMLElement>(null);
+  const dragging = useRowDrag(
+    () => aside.current?.querySelector<HTMLElement>(".tree") ?? null,
+    ({ kind, id, index }: Drop) => {
+      if (kind === "device") {
+        onMoveDevice(id, index);
+        return;
+      }
+      for (const device of devices) {
+        const machineId = device.state?.machine.id;
+        for (const workspace of device.state?.workspaces ?? []) {
+          if (!machineId) continue;
+          if (kind === "workspace" && workspace.id === id) {
+            onMoveWorkspace(machineId, id, index);
+          } else if (kind === "topic" && workspace.topics.some((topic) => topic.id === id)) {
+            onMoveTopic(machineId, workspace.id, id, index);
+          }
+        }
+      }
+    },
+  );
   const menuAt = (target: Element): MenuGroups => {
     const { machine, topic } = target.closest<HTMLElement>(".row.topic")?.dataset ?? {};
     if (machine && topic) return topicMenu(machine, topic);
     const row = target.closest<HTMLElement>(".row.workspace")?.dataset ?? {};
     if (row.machine && row.workspace) return workspaceMenu(row.machine, row.workspace);
+    const { url } = target.closest<HTMLElement>(".row.device")?.dataset ?? {};
+    if (url) return deviceMenu(url);
     return target.closest(".row") ? [] : appMenu;
   };
   return (
-    <aside className="side" data-tauri-drag-region onKeyDown={(event) => onSidebarKey(event, onPreview)}>
+    <aside
+      ref={aside}
+      className="side"
+      data-tauri-drag-region
+      onKeyDown={(event) => onSidebarKey(event, onPreview)}
+      {...dragging}
+    >
       <RightClickMenu render={<nav className="tree" />} groupsAt={menuAt}>
         {devices.map((device) => {
           const online = isOnline(device);
@@ -117,13 +161,15 @@ export function Sidebar({
           const meta = deviceStatus(device, now);
           const pageShown = view?.kind === "device" && view.machineId === machineId;
           return (
-            <section key={device.url}>
+            <section key={device.url} data-drag="device" data-drag-id={device.url}>
               {/* Its page says why it's away, so an offline device can be landed on too. */}
               <div
                 className={`row device ${online ? "" : "off"} ${pageShown ? "current" : ""}`}
                 title={connectionProblem(device)}
                 data-nav={machineId ? "" : undefined}
                 data-machine={machineId}
+                data-url={device.url}
+                data-drag-handle="device"
                 tabIndex={pageShown ? 0 : -1}
                 onClick={() => machineId && onView({ kind: "device", machineId })}
               >
@@ -160,14 +206,23 @@ export function Sidebar({
                   view?.kind === "workspace" &&
                   view.machineId === machineId &&
                   view.workspaceId === workspace.id;
+                const newTopicShown =
+                  view?.kind === "new_topic" &&
+                  view.machineId === machineId &&
+                  view.workspaceId === workspace.id;
                 return (
-                <div key={workspace.id}>
+                <div
+                  key={workspace.id}
+                  data-drag={online ? "workspace" : undefined}
+                  data-drag-id={workspace.id}
+                >
                   <div
                     className={`row workspace ${shown ? "current" : ""}`}
                     title={workspace.path}
                     data-nav={online ? "" : undefined}
                     data-machine={machineId}
                     data-workspace={workspace.id}
+                    data-drag-handle="workspace"
                     tabIndex={shown ? 0 : -1}
                     onClick={() =>
                       machineId &&
@@ -192,9 +247,11 @@ export function Sidebar({
                   </div>
                   {online && workspace.topics.length === 0 && (
                     <button
-                      className="row empty"
+                      className={`row empty ${newTopicShown ? "current" : ""}`}
                       data-nav
-                      tabIndex={-1}
+                      data-machine={machineId}
+                      data-new-topic={workspace.id}
+                      tabIndex={newTopicShown ? 0 : -1}
                       onClick={() => onNewTopic(device, workspace)}
                     >
                       <Icon name="add" />
@@ -214,6 +271,9 @@ export function Sidebar({
                         data-nav
                         data-machine={machineId}
                         data-topic={topic.id}
+                        data-drag={online ? "topic" : undefined}
+                        data-drag-id={topic.id}
+                        data-drag-handle="topic"
                         tabIndex={current ? 0 : -1}
                         onClick={() =>
                           machineId && onView({ kind: "topic", machineId, topicId: topic.id })
