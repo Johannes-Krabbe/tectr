@@ -340,6 +340,7 @@ impl Store {
             net: None,
             join_requests: Vec::new(),
             clones: Vec::new(),
+            config: Box::default(),
         })
     }
 

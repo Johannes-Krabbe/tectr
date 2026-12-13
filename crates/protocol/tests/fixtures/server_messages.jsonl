@@ -61,3 +61,4 @@
 {"type":"response","id":42,"result":{"Ok":{"output":"closed_workspaces","workspaces":[{"id":"w1","name":"repo","path":"/repo","closed_at_ms":1700000000000,"topics":3}]}}}
 {"type":"state_changed","change":{"change":"workspace_removed","workspace_id":"w1"}}
 {"type":"state_changed","change":{"change":"workspace_added","workspace":{"id":"w1","name":"repo","path":"/repo","topics":[]},"at":2}}
+{"type":"state_changed","change":{"change":"daemon_config_changed","config":{"path":"/Users/me/.config/tectr/daemon.lua","locked":["name","agents.claude.model"],"problems":["agents.codex isn't added yet"]}}}

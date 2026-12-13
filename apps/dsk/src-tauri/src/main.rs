@@ -5,7 +5,6 @@
 // Don't open a console window next to the app on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::ffi::OsString;
 use std::fs;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -16,7 +15,7 @@ use protocol::{
     Channel, Command, CommandOutput, MachineId, SessionEvent, SessionRef, TerminalColors,
     TerminalId,
 };
-use settings::{Binding, InstalledFont, Scheme, Settings, Store, Value};
+use settings::{EVENTS, Outcome, Scheme, Settings, Store};
 use tauri::ipc::{InvokeBody, InvokeResponseBody};
 #[cfg(target_os = "macos")]
 use tauri::menu::{
@@ -32,11 +31,6 @@ const FRAME: Duration = Duration::from_millis(16);
 const SETTLE: Duration = Duration::from_millis(50);
 
 type SharedSettings = Arc<Mutex<Store>>;
-
-/// The theme being tried out in a list, which the window shows until the list closes. It's
-/// never saved, so it stays out of the settings.
-#[derive(Default)]
-struct TriedTheme(Mutex<Option<String>>);
 
 fn lock(store: &SharedSettings) -> MutexGuard<'_, Store> {
     store.lock().unwrap_or_else(PoisonError::into_inner)
@@ -277,70 +271,105 @@ fn settings(store: State<'_, SharedSettings>) -> Settings {
     lock(&store).settings()
 }
 
+/// Toasts the config asked for while it loaded at launch, which come before the webview is
+/// listening for them.
 #[tauri::command]
-fn set_keybind(
-    store: State<'_, SharedSettings>,
-    id: String,
-    bindings: Vec<Binding>,
-) -> Result<Settings, String> {
-    let mut store = lock(&store);
-    store.set_keybind(&id, bindings)?;
-    Ok(store.settings())
+fn config_toasts(store: State<'_, SharedSettings>) -> Vec<String> {
+    lock(&store).take_toasts()
 }
 
+/// Runs what the config does when something happens in the app. Lua runs off the threads
+/// that answer the webview, and repaints what the webview can't draw if it changed the look.
+/// The webview renders agent output, so it can only name events the config can listen to.
 #[tauri::command]
-fn reset_keybind(store: State<'_, SharedSettings>, id: String) -> Result<Settings, String> {
-    let mut store = lock(&store);
-    store.reset_keybind(&id)?;
-    Ok(store.settings())
-}
-
-#[tauri::command]
-fn set_appearance(
+async fn config_event(
     app: AppHandle,
-    store: State<'_, SharedSettings>,
-    id: String,
-    value: Value,
-) -> Result<Settings, String> {
-    // Let go before repainting, which needs this lock and can run right here.
-    let settings = {
-        let mut store = lock(&store);
-        store.set_appearance(&id, value)?;
-        store.settings()
-    };
-    repaint_windows(&app);
-    Ok(settings)
+    event: String,
+    context: serde_json::Value,
+) -> Result<Outcome, String> {
+    if !EVENTS.contains(&event.as_str()) {
+        return Err(format!("{event} isn't an event"));
+    }
+    run_config(app, move |store| store.event(&event, &context)).await
 }
 
+/// Runs what the config bound to a key with `tectr.bind`.
 #[tauri::command]
-fn reset_appearance(
+async fn config_key(
     app: AppHandle,
-    store: State<'_, SharedSettings>,
-    id: String,
-) -> Result<Settings, String> {
-    let settings = {
-        let mut store = lock(&store);
-        store.reset_appearance(&id)?;
-        store.settings()
-    };
-    repaint_windows(&app);
-    Ok(settings)
+    index: usize,
+    context: serde_json::Value,
+) -> Result<Outcome, String> {
+    run_config(app, move |store| store.key(index, &context)).await
 }
 
-/// Shows a theme in what the webview can't draw while it's being tried out. Nothing goes back
-/// to the settings until this gets None. A theme that doesn't exist shows the settings' own.
-#[tauri::command]
-fn try_window_theme(app: AppHandle, tried: State<'_, TriedTheme>, theme: Option<String>) {
-    *tried.0.lock().unwrap_or_else(PoisonError::into_inner) = theme;
-    repaint_windows(&app);
-}
-
-/// Reading every font file takes a while, so this stays off the threads that answer the webview.
-#[tauri::command]
-async fn installed_fonts() -> Vec<InstalledFont> {
-    tauri::async_runtime::spawn_blocking(settings::installed_fonts)
+async fn run_config(
+    app: AppHandle,
+    run: impl FnOnce(&mut Store) -> Outcome + Send + 'static,
+) -> Result<Outcome, String> {
+    let store = app.state::<SharedSettings>().inner().clone();
+    // Let go of the lock before repainting, which needs it.
+    let outcome = tauri::async_runtime::spawn_blocking(move || run(&mut lock(&store)))
         .await
-        .unwrap_or_default()
+        .map_err(|error| error.to_string())?;
+    if outcome.settings.is_some() {
+        repaint_windows(&app);
+    }
+    Ok(outcome)
+}
+
+/// Opens the config in `general.editor`, run through the login shell so it finds what a
+/// terminal would, or else the way the system opens Lua files.
+#[tauri::command]
+fn open_config(store: State<'_, SharedSettings>) -> Result<(), String> {
+    let (path, editor) = {
+        let store = lock(&store);
+        (store.path().to_owned(), store.editor())
+    };
+    if editor.is_empty() {
+        return open_with_system(&path);
+    }
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
+    std::process::Command::new(shell)
+        .args([
+            "-l",
+            "-c",
+            &format!("{editor} \"$0\""),
+            &path.display().to_string(),
+        ])
+        .spawn()
+        .map(drop)
+        .map_err(|error| format!("Couldn't run {editor}: {error}"))
+}
+
+/// macOS has no app for Lua files until someone chooses one, so then it's the text editor.
+fn open_with_system(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let path = path.to_owned();
+        std::thread::spawn(move || {
+            let opened = std::process::Command::new("open")
+                .arg(&path)
+                .status()
+                .is_ok_and(|status| status.success());
+            if !opened {
+                let _ = std::process::Command::new("open")
+                    .arg("-t")
+                    .arg(&path)
+                    .status();
+            }
+        });
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    open::that_detached(path).map_err(|error| error.to_string())
+}
+
+/// Shows the folder the config is in, with its reference and modules.
+#[tauri::command]
+fn reveal_config(store: State<'_, SharedSettings>) -> Result<(), String> {
+    let folder = lock(&store).folder().to_owned();
+    open::that_detached(folder).map_err(|error| error.to_string())
 }
 
 /// Long blocks take a while, so this stays off the threads that answer the webview.
@@ -382,44 +411,50 @@ fn write_clipboard(text: String) -> Result<(), String> {
     clipboard.set_text(text).map_err(|error| error.to_string())
 }
 
-/// Applies the settings file whenever something else saves it. Saving usually replaces
-/// the file, so this watches its folder. If it's a symlink, the folder it points into too.
+/// Runs the config again whenever it or a module next to it is saved. Saving usually
+/// replaces the file, so this watches the folder, and the folder a symlinked config points
+/// into too.
 fn watch_settings(app: AppHandle, store: SharedSettings) -> notify::Result<RecommendedWatcher> {
-    let path = lock(&store).path().to_owned();
+    let (path, folder) = {
+        let store = lock(&store);
+        (store.path().to_owned(), store.folder().to_owned())
+    };
     let real = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-    let names: Vec<OsString> = [&path, &real]
-        .into_iter()
-        .filter_map(|path| path.file_name().map(OsString::from))
-        .collect();
+    let watched = store.clone();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let Ok(event) = event else { return };
-        let about_settings = event
-            .paths
-            .iter()
-            .filter_map(|path| path.file_name())
-            .any(|name| names.iter().any(|ours| ours == name));
-        if !about_settings {
+        let about_config = {
+            let store = lock(&watched);
+            event.paths.iter().any(|changed| {
+                store.is_config_file(changed) || changed.file_name() == real.file_name()
+            })
+        };
+        if !about_config {
             return;
         }
         std::thread::sleep(SETTLE);
         // Let go before emitting: sync commands wait for this lock on the main thread,
         // and emitting can need the main thread.
-        let changed = {
-            let mut store = lock(&store);
-            store.reload().then(|| store.settings())
+        // Sent even when nothing shown changed: the handlers may have, and the webview tells
+        // the new ones where things stand.
+        let (settings, toasts) = {
+            let mut store = lock(&watched);
+            store.reload();
+            (store.settings(), store.take_toasts())
         };
-        if let Some(settings) = changed {
-            repaint_windows(&app);
-            let _ = app.emit("settings-changed", settings);
+        repaint_windows(&app);
+        let _ = app.emit("settings-changed", settings);
+        if !toasts.is_empty() {
+            let _ = app.emit("config-toasts", toasts);
         }
     })?;
-    let mut folders: Vec<_> = [path.parent(), real.parent()]
-        .into_iter()
-        .flatten()
-        .collect();
-    folders.dedup();
-    for folder in folders {
-        watcher.watch(folder, RecursiveMode::NonRecursive)?;
+    watcher.watch(&folder, RecursiveMode::Recursive)?;
+    if let Some(elsewhere) = fs::canonicalize(&path)
+        .ok()
+        .and_then(|real| real.parent().map(std::path::Path::to_owned))
+        .filter(|parent| !parent.starts_with(&folder))
+    {
+        watcher.watch(&elsewhere, RecursiveMode::NonRecursive)?;
     }
     Ok(watcher)
 }
@@ -548,15 +583,6 @@ fn color_title_bar(window: &Window, color: Color) {
     }
 }
 
-fn tried_theme(manager: &impl Manager<tauri::Wry>) -> Option<String> {
-    manager
-        .try_state::<TriedTheme>()?
-        .0
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
-}
-
 /// The window shows wherever the webview doesn't, as around a resize, so it gets the
 /// `surface.base` of the theme in use, and so does the bar macOS shows in full screen. Runs on the main thread, where AppKit has to be used.
 fn paint_window(window: &Window) {
@@ -567,13 +593,9 @@ fn paint_window(window: &Window) {
         Ok(Theme::Light) => Scheme::Light,
         _ => Scheme::Dark,
     };
-    let tried = tried_theme(window);
     let [red, green, blue] = {
         let store = lock(&store);
-        tried.and_then(|id| store.theme_window(&id)).map_or_else(
-            || store.window_color(store.forced_scheme().unwrap_or(system)),
-            |(_, color)| color,
-        )
+        store.window_color(store.forced_scheme().unwrap_or(system))
     };
     let color = Color(red, green, blue, 0xff);
     let _ = window.set_background_color(Some(color));
@@ -598,14 +620,7 @@ fn repaint_windows(app: &AppHandle) {
         let Some(store) = handle.try_state::<SharedSettings>() else {
             return;
         };
-        let tried = tried_theme(&handle);
-        let scheme = {
-            let store = lock(&store);
-            tried
-                .and_then(|id| store.theme_window(&id))
-                .map(|(scheme, _)| scheme)
-                .or_else(|| store.forced_scheme())
-        };
+        let scheme = lock(&store).forced_scheme();
         let theme = scheme.map(|scheme| match scheme {
             Scheme::Dark => Theme::Dark,
             Scheme::Light => Theme::Light,
@@ -727,12 +742,12 @@ fn main() {
             app.manage(engine);
 
             let home = dirs::home_dir().ok_or("couldn't find your home folder")?;
-            // Dev builds keep their own file, so settings only dev knows don't show up as
+            // Dev builds keep their own config, so settings only dev knows don't show up as
             // problems in the installed app.
             let path = home
                 .join(".config")
                 .join(Channel::current().dir_name())
-                .join("dsk.toml");
+                .join("client.lua");
             let store = Arc::new(Mutex::new(Store::open(path)));
             match watch_settings(app.handle().clone(), store.clone()) {
                 // Dropping the watcher would stop it, so it lives as long as the app.
@@ -740,11 +755,10 @@ fn main() {
                     app.manage(watcher);
                 }
                 Err(error) => lock(&store).add_notice(format!(
-                    "Changes to the settings file need a restart to apply: {error}"
+                    "Changes to the config need a restart to apply: {error}"
                 )),
             }
             app.manage(store);
-            app.manage(TriedTheme::default());
             // Running from source next to the installed app, the title says which is which.
             if Channel::current() == Channel::Dev {
                 for window in app.webview_windows().into_values() {
@@ -766,12 +780,11 @@ fn main() {
             terminal_input,
             terminal_ack,
             settings,
-            set_keybind,
-            reset_keybind,
-            set_appearance,
-            reset_appearance,
-            try_window_theme,
-            installed_fonts,
+            config_toasts,
+            config_event,
+            config_key,
+            open_config,
+            reveal_config,
             highlight_code,
             open_url,
             read_clipboard,

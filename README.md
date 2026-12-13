@@ -167,75 +167,85 @@ cd apps/dsk && pnpm tauri dev
 
 It connects to the daemon on this machine, or to the ones in `TECTR_DAEMONS`. Everything is a button, a menu or a row, and Tab reaches all of it. Only what you do all the time has a shortcut, named in its tooltip or menu item: moving between topics and tabs, new and closed tabs, sending, interrupting, answering requests, and the sidebar's and diff's single keys.
 
-The app's own settings live in `~/.config/tectr/dsk.toml` (`~/.config/tectr-dev/dsk.toml` when built from source), which holds only what differs from the defaults and applies as soon as it's saved. `dsk.defaults.toml` next to it lists every setting. The file starts with `version`, which says which layout it's in: the app writes it, and brings a file from an older tectr up to date when it reads it, keeping what it was as `dsk.v1.toml`. Settings (⌘,) edits the same file, so people and agents can both change it. Every shortcut there is can be changed, in the first section:
+tectr is configured in Lua, in two files in `~/.config/tectr` (`~/.config/tectr-dev` when built from source): `client.lua` for the desktop app, and `daemon.lua` for the daemon on that machine. There's no settings screen: each file returns only what it sets, and applies as soon as it's saved. `client.d.lua` and `daemon.d.lua` next to them describe every setting, its default and the `tectr` module, and editors with the Lua language server use them for completion. Config at the bottom of the sidebar opens the file, in `general.editor` if it's set, and anything wrong with it shows above the panel.
 
-```toml
-[keybinds.nav]                # the shared default for moving around
-down = ["n", "down"]          # everything that follows nav.down moves with it
-input_down = ["ctrl+j", "down"]   # the same, for lists you search by typing
-
-[keybinds.sidebar]
-down = "s"                    # only the sidebar
-
-[keybinds.global]
-new_tab = "mod+g"             # mod is cmd on macOS, ctrl elsewhere
-interrupt = []                # no key
-
-[keybinds.permission]
-option_1 = { key = "1", hold_ms = 500 }     # has to be held for half a second
-option_2 = { key = "2", repeat = true }     # keeps firing while held
-
-[keybinds.pane]
-first = "g g"                 # a sequence, which works the way it does in Vim
+```lua
+---@type tectr.ClientConfig
+return {
+  general = { editor = "zed" },        -- what Config opens the file with
+  appearance = {
+    mode = "system",                   -- or light, or dark
+    dark_theme = "tokyo-night",        -- one theme for each mode
+    light_theme = "github-light",
+    text = { family = "IBM Plex Sans", size = 14 },
+    code = { family = "JetBrains Mono", size = 13, ligatures = false },
+    layout = { sidebar_side = "right", density = 90, panel_opacity = 85 },
+    themes = {                          -- your own, chosen by its key
+      midnight = { extends = "tokyo-night", ["surface.base"] = "#000000" },
+    },
+    -- What's behind the sidebar and the panel, top layer first. Colors are a theme's colors
+    -- by name, which follow the theme, or written out.
+    background = {
+      layers = {
+        tectr.radial { x = 0.1, y = 0, stops = { tectr.alpha("accent.solid", 0.25), tectr.stop("surface.base", 0.7) } },
+        tectr.linear { angle = 170, stops = { tectr.stop("surface.raised", 0), tectr.stop("surface.base", 0.6) } },
+      },
+    },
+  },
+  conversation = { steps = "shown" },  -- tool calls and thinking, instead of folded into one line
+  terminal = { size = 12, cursor = "bar" },
+  vim = { enabled = true, escape = "jk" },
+  keybinds = {
+    nav = { down = { "ctrl+n", "down" } },  -- the shared default: everything following nav.down moves
+    sidebar = { down = "s" },          -- only the sidebar
+    global = { new_tab = "mod+g", interrupt = {} },  -- mod is cmd on macOS, ctrl elsewhere; {} is no key
+    permission = { option_1 = { key = "1", hold_ms = 500 } },  -- has to be held for half a second
+    pane = { first = "g g" },          -- a sequence, which works the way it does in Vim
+  },
+}
 ```
 
-Appearance is in the same file, and Settings shows each change as it happens. Moving through a list of themes or fonts tries each one out before you choose:
+It's code, so it can compute what it sets, use `tectr.hostname` or `tectr.os` to serve several machines, and `require` modules from its folder. It can also react to the app: handlers can put settings on top of the file while it runs, show toasts and run global actions, and keys can run Lua.
 
-```toml
-[appearance]
-mode = "system"               # or light, or dark
-dark_theme = "tokyo-night"    # one theme for each mode
-light_theme = "github-light"
+```lua
+-- A workspace of its own color, and a darker background while an agent waits on you.
+tectr.on("focus", function(ctx)
+  local work = ctx.workspace and ctx.workspace.name == "client"
+  tectr.override("workspace", work and { appearance = { dark_theme = "nord" } } or nil)
+end)
 
-[appearance.text]
-family = "IBM Plex Sans"      # any installed font
-size = 14
+tectr.on("session", function(ctx)
+  if ctx.session.status == "waiting" then
+    tectr.notify(ctx.topic.name .. " needs you")
+  end
+end)
 
-[appearance.code]
-family = "JetBrains Mono"
-size = 13
-ligatures = false
-
-[appearance.layout]
-density = 90                  # also corners, sidebar_width and content_width
-
-[appearance.themes.midnight]  # your own theme, which then shows up in the lists
-extends = "tokyo-night"
-"surface.base" = "#000000"
+tectr.bind("mod+shift+n", function()
+  tectr.act("global.new_tab")
+end)
 ```
 
-Every other page of Settings has a section of its own:
+`daemon.lua` sets defaults for the device that win over what's chosen in the apps, which then show them as set there, and runs hooks on the daemon even with no app open. Hooks can start commands with `tectr.run`, without a shell. Taking a line out leaves the value as it was, and the apps can change it again.
 
-```toml
-[general]
-toast_duration = 5            # how long a result stays at the bottom of the window
+```lua
+-- A sound when an agent finishes or needs you, on the machine it runs on.
+tectr.on("status", function(ctx)
+  if ctx.session.status == "done" or ctx.session.status == "waiting_for_you" then
+    tectr.run({ "say", ctx.topic.name .. " " .. ctx.session.status })
+  end
+end)
 
-[conversation]
-steps = "shown"               # tool calls and thinking, instead of folded into one line
-
-[terminal]
-size = 12
-cursor = "bar"
-
-[vim]
-enabled = true                # vim keys in the message box and the new topic box
-escape = "jk"                 # leave insert mode with jk as well as Esc
-system_clipboard = false      # keep yanks out of the system clipboard
+---@type tectr.DaemonConfig
+return {
+  name = "studio",                     -- what every app calls this device
+  keep_awake = true,                   -- while agents work
+  agents = { claude = { model = "opus", effort = "high" } },  -- what new tabs start on
+}
 ```
 
 The app comes with its own two themes plus Catppuccin, Tokyo Night, Dracula, One, GitHub, Nord, Gruvbox, Solarized, Rosé Pine, Monokai and Vague, in dark and light where they have both.
 
-To start topics from the app, add a provider first: hover a device in the sidebar and click the settings icon, or press Enter on it. Adding one starts that agent once on that device to ask which models and modes it offers.
+To start topics from the app, add an agent first, on its device's page: click the device in the sidebar, or press Enter on it. Adding one starts that agent once on that device to ask which models and modes it offers.
 
 ## Release
 

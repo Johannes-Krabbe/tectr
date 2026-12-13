@@ -79,6 +79,8 @@ pub struct Config {
     /// often than this, so one that's this quiet has gone, or gave up on this daemon while
     /// it couldn't be reached.
     pub client_silence: Duration,
+    /// This machine's `daemon.lua`, which the daemon follows once it starts. None for none.
+    pub config_file: Option<PathBuf>,
 }
 
 impl Config {
@@ -93,6 +95,7 @@ impl Config {
             mcp_home: ConfigHome::from_env(),
             shell: Shell::login(),
             cli: None,
+            config_file: None,
             tailnet: Tailnet::default(),
             client_silence: Liveness::default().daemon_limit(),
         }
@@ -163,6 +166,9 @@ impl Daemon {
             },
         )?;
         let machine_id = core.machine().id;
+        if let Some(path) = config.config_file {
+            core.follow_config(path);
+        }
         core.start_remote(loopback);
         tokio::spawn(core.clone().refresh_providers());
         tokio::spawn(core.clone().refresh_branches(None));

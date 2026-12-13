@@ -1,16 +1,18 @@
-//! Every setting that's a row on a settings page, and the themes the app can look like. The
-//! module is named after `[appearance]`, where all of them once were. Each page now has a
-//! section of its own: `[general]`, `[appearance]`, `[conversation]`, `[terminal]`, `[vim]`.
+//! Every setting that's one value, and the themes the app can look like. The module is named
+//! after `appearance`, where all of them once were. Each area has a section of its own:
+//! `general`, `appearance`, `conversation`, `diff`, `terminal` and `vim`.
 //!
-//! `FIELDS` is the only place defaults live. The UI draws its rows from what's resolved
-//! here, and `apps/dsk/src/appearance.ts` turns the values into CSS variables. Themes are
-//! kept in `themes.toml`, in the same format as a theme written in the settings file.
+//! `FIELDS` is the only place defaults live, and what the reference next to the config is
+//! written from. `apps/dsk/src/appearance.ts` turns the values into CSS variables. Themes are
+//! kept in `themes.toml`, in the same shape as a theme written in the config.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use toml_edit::{DocumentMut, Item, Table};
+
+use crate::background::{self, Background};
 
 /// Where the file keeps themes of its own, each in a section under it.
 const THEMES: &str = "appearance.themes";
@@ -23,7 +25,7 @@ pub enum Scheme {
 }
 
 impl Scheme {
-    const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Dark => "dark",
             Self::Light => "light",
@@ -32,7 +34,7 @@ impl Scheme {
 }
 
 /// A setting's value, in the form the file and the UI both have it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum Value {
     Flag(bool),
@@ -41,15 +43,14 @@ pub enum Value {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct Choice {
+pub(crate) struct Choice {
     pub value: &'static str,
     pub label: &'static str,
 }
 
 /// What a setting can be, which also says how the UI lets you change it.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Kind {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Kind {
     Choice {
         options: &'static [Choice],
     },
@@ -71,17 +72,19 @@ pub enum Kind {
         unit: &'static str,
     },
     Toggle,
+    /// Any text on one line.
+    Text,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum DefaultValue {
+pub(crate) enum DefaultValue {
     Flag(bool),
     Number(f64),
     Text(&'static str),
 }
 
 impl DefaultValue {
-    fn value(self) -> Value {
+    pub(crate) fn value(self) -> Value {
         match self {
             Self::Flag(flag) => Value::Flag(flag),
             Self::Number(number) => Value::Number(number),
@@ -91,119 +94,24 @@ impl DefaultValue {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Field {
-    /// Its place in the file: `appearance.text.size` is `size` under `[appearance.text]`.
-    /// It starts with the page it's on, and settings in one section are listed together.
-    id: &'static str,
-    group: &'static str,
-    label: &'static str,
-    default: DefaultValue,
-    kind: Kind,
-}
-
-/// A section of the app's settings, and the section of the file with the same name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct Page {
+pub(crate) struct Field {
+    /// Its place in the config: `appearance.text.size` is `size` in `appearance.text`.
+    /// Settings in one section are listed together.
     pub id: &'static str,
-    pub title: &'static str,
+    /// What it is, for the reference next to the config.
+    pub label: &'static str,
+    pub default: DefaultValue,
+    pub kind: Kind,
 }
 
-pub const PAGES: &[Page] = &[
-    Page {
-        id: "general",
-        title: "General",
+const SIDES: &[Choice] = &[
+    Choice {
+        value: "left",
+        label: "Left",
     },
-    Page {
-        id: "appearance",
-        title: "Appearance",
-    },
-    Page {
-        id: "conversation",
-        title: "Conversation",
-    },
-    Page {
-        id: "diff",
-        title: "Diff",
-    },
-    Page {
-        id: "terminal",
-        title: "Terminal",
-    },
-    Page {
-        id: "vim",
-        title: "Vim",
-    },
-];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct FieldGroup {
-    pub id: &'static str,
-    pub title: &'static str,
-    /// The page it's shown on.
-    pub page: &'static str,
-}
-
-/// In the order they're shown, page by page.
-pub const GROUPS: &[FieldGroup] = &[
-    FieldGroup {
-        id: "interface",
-        title: "Interface",
-        page: "general",
-    },
-    FieldGroup {
-        id: "theme",
-        title: "Theme",
-        page: "appearance",
-    },
-    FieldGroup {
-        id: "text",
-        title: "Text",
-        page: "appearance",
-    },
-    FieldGroup {
-        id: "code",
-        title: "Code",
-        page: "appearance",
-    },
-    FieldGroup {
-        id: "layout",
-        title: "Layout",
-        page: "appearance",
-    },
-    FieldGroup {
-        id: "motion",
-        title: "Motion",
-        page: "appearance",
-    },
-    FieldGroup {
-        id: "transcript",
-        title: "Transcript",
-        page: "conversation",
-    },
-    FieldGroup {
-        id: "images",
-        title: "Images",
-        page: "conversation",
-    },
-    FieldGroup {
-        id: "diff",
-        title: "Diff",
-        page: "diff",
-    },
-    FieldGroup {
-        id: "terminal_display",
-        title: "Display",
-        page: "terminal",
-    },
-    FieldGroup {
-        id: "terminal_behavior",
-        title: "Behavior",
-        page: "terminal",
-    },
-    FieldGroup {
-        id: "vim",
-        title: "Message boxes",
-        page: "vim",
+    Choice {
+        value: "right",
+        label: "Right",
     },
 ];
 
@@ -314,10 +222,9 @@ const CURSORS: &[Choice] = &[
     },
 ];
 
-const FIELDS: &[Field] = &[
+pub(crate) const FIELDS: &[Field] = &[
     Field {
         id: "general.remote_path_delay",
-        group: "interface",
         label: "Remote path suggestions delay",
         default: DefaultValue::Number(150.0),
         kind: Kind::Number {
@@ -328,8 +235,13 @@ const FIELDS: &[Field] = &[
         },
     },
     Field {
+        id: "general.editor",
+        label: "The command that opens the config, like \"zed\" or \"code\". It runs in your login shell with the config's path after it, and empty opens it the way the system opens Lua files",
+        default: DefaultValue::Text(""),
+        kind: Kind::Text,
+    },
+    Field {
         id: "general.toast_duration",
-        group: "interface",
         label: "Toast duration",
         default: DefaultValue::Number(3.0),
         kind: Kind::Number {
@@ -341,14 +253,12 @@ const FIELDS: &[Field] = &[
     },
     Field {
         id: "appearance.mode",
-        group: "theme",
         label: "Mode",
         default: DefaultValue::Text("system"),
         kind: Kind::Choice { options: MODES },
     },
     Field {
         id: "appearance.dark_theme",
-        group: "theme",
         label: "Dark theme",
         default: DefaultValue::Text(DEFAULT_DARK_THEME),
         kind: Kind::Theme {
@@ -357,7 +267,6 @@ const FIELDS: &[Field] = &[
     },
     Field {
         id: "appearance.light_theme",
-        group: "theme",
         label: "Light theme",
         default: DefaultValue::Text(DEFAULT_LIGHT_THEME),
         kind: Kind::Theme {
@@ -366,7 +275,6 @@ const FIELDS: &[Field] = &[
     },
     Field {
         id: "appearance.text.family",
-        group: "text",
         label: "Font",
         default: DefaultValue::Text(""),
         kind: Kind::Font {
@@ -377,7 +285,6 @@ const FIELDS: &[Field] = &[
     },
     Field {
         id: "appearance.text.size",
-        group: "text",
         label: "Size",
         default: DefaultValue::Number(13.0),
         kind: Kind::Number {
@@ -389,7 +296,6 @@ const FIELDS: &[Field] = &[
     },
     Field {
         id: "appearance.text.line_height",
-        group: "text",
         label: "Line height in messages",
         default: DefaultValue::Number(1.55),
         kind: Kind::Number {
@@ -401,14 +307,12 @@ const FIELDS: &[Field] = &[
     },
     Field {
         id: "appearance.text.smoothing",
-        group: "text",
         label: "Font smoothing",
         default: DefaultValue::Text("antialiased"),
         kind: Kind::Choice { options: SMOOTHING },
     },
     Field {
         id: "appearance.code.family",
-        group: "code",
         label: "Font",
         default: DefaultValue::Text(""),
         kind: Kind::Font {
@@ -419,7 +323,6 @@ const FIELDS: &[Field] = &[
     },
     Field {
         id: "appearance.code.size",
-        group: "code",
         label: "Size",
         default: DefaultValue::Number(12.5),
         kind: Kind::Number {
@@ -431,7 +334,6 @@ const FIELDS: &[Field] = &[
     },
     Field {
         id: "appearance.code.line_height",
-        group: "code",
         label: "Line height",
         default: DefaultValue::Number(1.55),
         kind: Kind::Number {
@@ -443,14 +345,12 @@ const FIELDS: &[Field] = &[
     },
     Field {
         id: "appearance.code.ligatures",
-        group: "code",
         label: "Ligatures",
         default: DefaultValue::Flag(true),
         kind: Kind::Toggle,
     },
     Field {
         id: "appearance.layout.density",
-        group: "layout",
         label: "Density",
         default: DefaultValue::Number(100.0),
         kind: Kind::Number {
@@ -462,7 +362,6 @@ const FIELDS: &[Field] = &[
     },
     Field {
         id: "appearance.layout.corners",
-        group: "layout",
         label: "Corner roundness",
         default: DefaultValue::Number(100.0),
         kind: Kind::Number {
@@ -473,8 +372,13 @@ const FIELDS: &[Field] = &[
         },
     },
     Field {
+        id: "appearance.layout.sidebar_side",
+        label: "Which side the sidebar is on",
+        default: DefaultValue::Text("left"),
+        kind: Kind::Choice { options: SIDES },
+    },
+    Field {
         id: "appearance.layout.sidebar_width",
-        group: "layout",
         label: "Sidebar width",
         default: DefaultValue::Number(256.0),
         kind: Kind::Number {
@@ -486,7 +390,6 @@ const FIELDS: &[Field] = &[
     },
     Field {
         id: "appearance.layout.content_width",
-        group: "layout",
         label: "Message width",
         default: DefaultValue::Number(800.0),
         kind: Kind::Number {
@@ -498,7 +401,6 @@ const FIELDS: &[Field] = &[
     },
     Field {
         id: "appearance.layout.gradient",
-        group: "layout",
         label: "Background gradient",
         default: DefaultValue::Number(50.0),
         kind: Kind::Number {
@@ -509,8 +411,18 @@ const FIELDS: &[Field] = &[
         },
     },
     Field {
+        id: "appearance.layout.panel_opacity",
+        label: "How much of the panel's color covers the background behind it",
+        default: DefaultValue::Number(100.0),
+        kind: Kind::Number {
+            min: 0.0,
+            max: 100.0,
+            step: 5.0,
+            unit: "%",
+        },
+    },
+    Field {
         id: "appearance.layout.grain",
-        group: "layout",
         label: "Background grain",
         default: DefaultValue::Number(50.0),
         kind: Kind::Number {
@@ -522,7 +434,6 @@ const FIELDS: &[Field] = &[
     },
     Field {
         id: "appearance.layout.scrollbars",
-        group: "layout",
         label: "Scroll bars",
         default: DefaultValue::Text("while_scrolling"),
         kind: Kind::Choice {
@@ -531,42 +442,36 @@ const FIELDS: &[Field] = &[
     },
     Field {
         id: "appearance.motion.status_icons",
-        group: "motion",
         label: "Status icons",
         default: DefaultValue::Flag(true),
         kind: Kind::Toggle,
     },
     Field {
         id: "appearance.motion.transcript",
-        group: "motion",
         label: "Transcript",
         default: DefaultValue::Flag(true),
         kind: Kind::Toggle,
     },
     Field {
         id: "conversation.steps",
-        group: "transcript",
         label: "Tool calls and thinking",
         default: DefaultValue::Text("folded"),
         kind: Kind::Choice { options: STEPS },
     },
     Field {
         id: "conversation.images.message_box",
-        group: "images",
         label: "Thumbnails in the message box",
         default: DefaultValue::Flag(true),
         kind: Kind::Toggle,
     },
     Field {
         id: "conversation.images.transcript",
-        group: "images",
         label: "Thumbnails above your messages",
         default: DefaultValue::Flag(true),
         kind: Kind::Toggle,
     },
     Field {
         id: "diff.default_scope",
-        group: "diff",
         label: "A new diff shows",
         default: DefaultValue::Text("uncommitted"),
         kind: Kind::Choice {
@@ -575,21 +480,18 @@ const FIELDS: &[Field] = &[
     },
     Field {
         id: "diff.file_list",
-        group: "diff",
         label: "List of files",
         default: DefaultValue::Flag(true),
         kind: Kind::Toggle,
     },
     Field {
         id: "diff.wrap",
-        group: "diff",
         label: "Wrap long lines",
         default: DefaultValue::Flag(false),
         kind: Kind::Toggle,
     },
     Field {
         id: "terminal.size",
-        group: "terminal_display",
         label: "Text size",
         default: DefaultValue::Number(13.0),
         kind: Kind::Number {
@@ -601,7 +503,6 @@ const FIELDS: &[Field] = &[
     },
     Field {
         id: "terminal.line_height",
-        group: "terminal_display",
         label: "Line height",
         default: DefaultValue::Number(1.0),
         kind: Kind::Number {
@@ -613,28 +514,24 @@ const FIELDS: &[Field] = &[
     },
     Field {
         id: "terminal.cursor",
-        group: "terminal_display",
         label: "Cursor",
         default: DefaultValue::Text("block"),
         kind: Kind::Choice { options: CURSORS },
     },
     Field {
         id: "terminal.cursor_blink",
-        group: "terminal_display",
         label: "Blinking cursor",
         default: DefaultValue::Flag(false),
         kind: Kind::Toggle,
     },
     Field {
         id: "terminal.option_as_meta",
-        group: "terminal_behavior",
         label: "Option as Meta",
         default: DefaultValue::Flag(false),
         kind: Kind::Toggle,
     },
     Field {
         id: "terminal.scrollback",
-        group: "terminal_behavior",
         label: "History",
         default: DefaultValue::Number(10000.0),
         kind: Kind::Number {
@@ -646,21 +543,18 @@ const FIELDS: &[Field] = &[
     },
     Field {
         id: "vim.enabled",
-        group: "vim",
         label: "Vim keys",
         default: DefaultValue::Flag(false),
         kind: Kind::Toggle,
     },
     Field {
         id: "vim.start",
-        group: "vim",
         label: "Starts in",
         default: DefaultValue::Text("insert"),
         kind: Kind::Choice { options: VIM_MODES },
     },
     Field {
         id: "vim.escape",
-        group: "vim",
         label: "Leave insert mode with",
         default: DefaultValue::Text(""),
         kind: Kind::Choice {
@@ -669,7 +563,6 @@ const FIELDS: &[Field] = &[
     },
     Field {
         id: "vim.system_clipboard",
-        group: "vim",
         label: "Use the system clipboard",
         default: DefaultValue::Flag(true),
         kind: Kind::Toggle,
@@ -684,12 +577,7 @@ fn field(id: &str) -> Option<&'static Field> {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ResolvedField {
     pub id: &'static str,
-    pub group: &'static str,
-    pub label: &'static str,
-    pub kind: Kind,
     pub value: Value,
-    /// The file sets this, so it can be reset.
-    pub customized: bool,
 }
 
 /// A theme with every color worked out.
@@ -698,26 +586,26 @@ pub struct Theme {
     pub id: String,
     pub name: String,
     pub scheme: Scheme,
-    /// Written in the settings file, rather than coming with the app.
+    /// Written in the config, rather than coming with the app.
     pub custom: bool,
     /// By token name without `color.`, such as `surface.base`.
     pub colors: BTreeMap<String, String>,
 }
 
-/// What the UI needs to apply and show the appearance.
+/// What the UI needs to apply the appearance.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Appearance {
-    pub pages: &'static [Page],
-    pub groups: &'static [FieldGroup],
     pub fields: Vec<ResolvedField>,
     pub themes: Vec<Theme>,
+    pub background: Background,
 }
 
-/// What the file says.
+/// What the config says.
 #[derive(Debug, Clone, Default)]
 pub struct Values {
     overrides: HashMap<&'static str, Value>,
     custom: Vec<Theme>,
+    background: Background,
 }
 
 impl Values {
@@ -746,7 +634,7 @@ impl Values {
         Some((theme.scheme, base_color(theme)))
     }
 
-    fn text(&self, id: &str) -> &str {
+    pub fn text(&self, id: &str) -> &str {
         match self.overrides.get(id) {
             Some(Value::Text(text)) => text,
             _ => match field(id).map(|field| field.default) {
@@ -761,15 +649,11 @@ impl Values {
             .iter()
             .map(|field| ResolvedField {
                 id: field.id,
-                group: field.group,
-                label: field.label,
-                kind: field.kind,
                 value: self
                     .overrides
                     .get(field.id)
                     .cloned()
                     .unwrap_or_else(|| field.default.value()),
-                customized: self.overrides.contains_key(field.id),
             })
             .collect();
         let themes = builtin_themes()
@@ -778,10 +662,9 @@ impl Values {
             .chain(self.custom.iter().cloned())
             .collect();
         Appearance {
-            pages: PAGES,
-            groups: GROUPS,
             fields,
             themes,
+            background: self.background.clone(),
         }
     }
 }
@@ -789,7 +672,7 @@ impl Values {
 // ----- Colors -----
 
 /// `#rrggbb` or `#rrggbbaa`, as red, green, blue and alpha.
-fn channels(hex: &str) -> Option<[u8; 4]> {
+pub(crate) fn channels(hex: &str) -> Option<[u8; 4]> {
     let digits = hex.strip_prefix('#')?;
     if !matches!(digits.len(), 6 | 8) || !digits.is_ascii() {
         return None;
@@ -851,7 +734,7 @@ fn contrast(a: &str, b: &str) -> f64 {
 
 /// Every color a theme ends up with. These are the names in `design/tokens`, without
 /// `color.`, and a test checks that they're the same.
-const TOKENS: &[&str] = &[
+pub(crate) const TOKENS: &[&str] = &[
     "surface.base",
     "surface.panel",
     "surface.raised",
@@ -1159,6 +1042,15 @@ fn builtin_themes() -> &'static [Builtin] {
     })
 }
 
+/// The IDs of the themes that come with the app, for one mode.
+pub(crate) fn builtin_ids(scheme: Scheme) -> Vec<&'static str> {
+    builtin_themes()
+        .iter()
+        .filter(|builtin| builtin.theme.scheme == scheme)
+        .map(|builtin| builtin.theme.id.as_str())
+        .collect()
+}
+
 fn base_color(theme: &Theme) -> [u8; 3] {
     let [r, g, b, _] = theme
         .colors
@@ -1328,6 +1220,13 @@ fn checked(field: &Field, value: Value, custom: &[Theme]) -> Result<Value, Strin
             }
         }
         (Kind::Toggle, Value::Flag(flag)) => Ok(Value::Flag(flag)),
+        (Kind::Text, Value::Text(text)) => {
+            if text.chars().count() > 500 || text.chars().any(char::is_control) {
+                Err(format!("{id} has to be one line of text"))
+            } else {
+                Ok(Value::Text(text))
+            }
+        }
         (kind, _) => Err(match kind {
             Kind::Toggle => format!("{id} has to be true or false"),
             Kind::Number { .. } => format!("{id} has to be a number"),
@@ -1372,7 +1271,7 @@ fn read_section(path: &str, item: &Item, values: &mut Values, problems: &mut Vec
     };
     for (name, item) in table.iter() {
         let inner = format!("{path}.{name}");
-        if inner == THEMES {
+        if inner == THEMES || inner == background::PATH {
             continue;
         }
         if is_section(&inner) {
@@ -1383,9 +1282,16 @@ fn read_section(path: &str, item: &Item, values: &mut Values, problems: &mut Vec
     }
 }
 
-/// The names of the file's sections that are read here.
-pub fn sections() -> impl Iterator<Item = &'static str> {
-    PAGES.iter().map(|page| page.id)
+/// The names of the config's sections that are read here, in the order they're listed.
+pub fn sections() -> Vec<&'static str> {
+    let mut sections: Vec<&'static str> = Vec::new();
+    for field in FIELDS {
+        let section = field.id.split('.').next().unwrap_or_default();
+        if !sections.contains(&section) {
+            sections.push(section);
+        }
+    }
+    sections
 }
 
 fn item_at<'a>(table: &'a Table, path: &str) -> Option<&'a Item> {
@@ -1409,141 +1315,10 @@ pub fn parse(root: &Table, problems: &mut Vec<String>) -> Values {
             read_section(section, item, &mut values, problems);
         }
     }
+    if let Some(item) = item_at(root, background::PATH) {
+        values.background = background::parse(item, problems);
+    }
     values
-}
-
-/// Sets a value in the file, after checking it.
-pub fn set(
-    document: &mut DocumentMut,
-    current: &Values,
-    id: &str,
-    value: Value,
-) -> Result<(), String> {
-    let field = field(id).ok_or_else(|| format!("{id} isn't a known setting"))?;
-    let value = checked(field, value, &current.custom)?;
-    let (section, key) = field
-        .id
-        .rsplit_once('.')
-        .ok_or_else(|| format!("{id} has no section"))?;
-    let mut table = document.as_table_mut();
-    for name in section.split('.') {
-        table = crate::keybinds::subtable(table, name)?;
-    }
-    table.insert(key, toml_item(&value));
-    Ok(())
-}
-
-/// Takes a value out of the file, and any section left empty, unless it has comments.
-/// Only a setting can be named, because the name comes from the webview.
-pub fn remove(document: &mut DocumentMut, id: &str) -> Result<(), String> {
-    let field = field(id).ok_or_else(|| format!("{id} isn't a known setting"))?;
-    let path: Vec<&str> = field.id.split('.').collect();
-    remove_at(document.as_table_mut(), &path);
-    Ok(())
-}
-
-fn remove_at(table: &mut dyn toml_edit::TableLike, path: &[&str]) {
-    match path {
-        [] => {}
-        [key] => {
-            table.remove(key);
-        }
-        [name, rest @ ..] => {
-            if let Some(inner) = table.get_mut(name).and_then(Item::as_table_like_mut) {
-                remove_at(inner, rest);
-            }
-            remove_if_empty(table, name);
-        }
-    }
-}
-
-/// Takes out a section with nothing in it, unless a comment says something about it.
-pub fn remove_if_empty(parent: &mut dyn toml_edit::TableLike, name: &str) {
-    let Some(table) = parent.get(name).and_then(Item::as_table) else {
-        return;
-    };
-    let commented = table
-        .decor()
-        .prefix()
-        .and_then(|prefix| prefix.as_str())
-        .is_some_and(|prefix| prefix.contains('#'));
-    if table.is_empty() && !commented {
-        parent.remove(name);
-    }
-}
-
-/// Whole numbers are written without a point, as people would write them.
-fn toml_item(value: &Value) -> Item {
-    match value {
-        Value::Flag(flag) => toml_edit::value(*flag),
-        Value::Text(text) => toml_edit::value(text.as_str()),
-        // Checked against each setting's range, so far inside what i64 holds exactly.
-        #[allow(clippy::cast_possible_truncation)]
-        Value::Number(number) if number.fract() == 0.0 => toml_edit::value(*number as i64),
-        Value::Number(number) => toml_edit::value(*number),
-    }
-}
-
-fn default_line(field: &Field) -> String {
-    let key = field.id.rsplit_once('.').map_or(field.id, |(_, key)| key);
-    let value = toml_item(&field.default.value());
-    format!("{key} = {}\n", value.to_string().trim())
-}
-
-/// Every page's section in `dsk.defaults.toml`.
-pub fn reference() -> String {
-    let dark: Vec<&str> = builtin_themes()
-        .iter()
-        .filter(|b| b.theme.scheme == Scheme::Dark)
-        .map(|b| b.theme.id.as_str())
-        .collect();
-    let light: Vec<&str> = builtin_themes()
-        .iter()
-        .filter(|b| b.theme.scheme == Scheme::Light)
-        .map(|b| b.theme.id.as_str())
-        .collect();
-    let tokens = TOKENS
-        .chunks(4)
-        .map(|line| format!("#   {}", line.join(", ")))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let notes = format!(
-        "\n# Appearance\n\
-         #\n\
-         # mode is system, light or dark.\n\
-         # Dark themes: {}\n\
-         # Light themes: {}\n\
-         # A font is one family's name, or empty for the one that comes with the app. Use\n\
-         # system-ui or ui-monospace for the system's own.\n\
-         #\n\
-         # To make a theme, add a section with any name and choose it as dark_theme or light_theme:\n\
-         #\n\
-         #   [appearance.themes.midnight]\n\
-         #   name = \"Midnight\"\n\
-         #   extends = \"tokyo-night\"         # or mode = \"dark\" to start from tectr's own\n\
-         #   \"surface.base\" = \"#000000\"\n\
-         #   \"accent.solid\" = \"#ff7a00\"      # the tints made from it follow\n\
-         #\n\
-         # A theme can set any of these, as \"#rrggbb\" or \"#rrggbbaa\":\n\
-         {tokens}\n",
-        dark.join(", "),
-        light.join(", "),
-    );
-    let mut out = String::new();
-    let mut section = "";
-    for field in FIELDS {
-        let table = field.id.rsplit_once('.').map_or("", |(table, _)| table);
-        if table != section {
-            if table == "appearance" {
-                out.push_str(&notes);
-            }
-            out.push_str(&format!("\n[{table}]\n"));
-            section = table;
-        }
-        out.push_str(&default_line(field));
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1823,32 +1598,8 @@ mod tests {
     }
 
     #[test]
-    fn every_field_is_in_a_group_and_its_default_passes_its_own_check() {
-        for group in GROUPS {
-            assert!(
-                PAGES.iter().any(|page| page.id == group.page),
-                "{} is on a page that doesn't exist",
-                group.id
-            );
-            assert!(
-                FIELDS.iter().any(|field| field.group == group.id),
-                "{} has no settings",
-                group.id
-            );
-        }
-        // A page's groups are listed together, so the UI can show them in this order.
-        let pages: Vec<&str> = GROUPS.iter().map(|group| group.page).collect();
-        let mut in_order = pages.clone();
-        in_order.sort_by_key(|page| PAGES.iter().position(|known| known.id == *page));
-        assert_eq!(pages, in_order);
+    fn every_default_passes_its_own_check() {
         for field in FIELDS {
-            // Its place in the file is under the section of the page it shows on, which is
-            // also what makes it one of the sections that get read.
-            let page = GROUPS
-                .iter()
-                .find(|group| group.id == field.group)
-                .map(|group| group.page);
-            assert_eq!(field.id.split('.').next(), page, "{}", field.id);
             assert_eq!(
                 checked(field, field.default.value(), &[]),
                 Ok(field.default.value()),
@@ -1856,6 +1607,20 @@ mod tests {
                 field.id
             );
         }
+    }
+
+    #[test]
+    fn the_background_is_read_with_the_rest() {
+        let (values, problems) = parsed(
+            "[appearance.background]\nlayers = [{ type = \"solid\", color = \"accent.solid\" }]\n\
+             [appearance.layout]\nsidebar_side = \"right\"\n",
+        );
+        assert_eq!(problems, Vec::<String>::new());
+        assert_eq!(values.resolve().background.layers.len(), 1);
+        assert_eq!(
+            value(&values, "appearance.layout.sidebar_side"),
+            Value::Text("right".to_owned())
+        );
     }
 
     #[test]
@@ -2096,18 +1861,6 @@ mod tests {
             value(&values, "appearance.text.line_height"),
             Value::Number(1.6)
         );
-    }
-
-    #[test]
-    fn the_webview_can_send_any_kind_of_value() {
-        for (json, value) in [
-            ("14", Value::Number(14.0)),
-            ("13.5", Value::Number(13.5)),
-            ("true", Value::Flag(true)),
-            ("\"nord\"", Value::Text("nord".to_owned())),
-        ] {
-            assert_eq!(serde_json::from_str::<Value>(json).unwrap(), value);
-        }
     }
 
     #[test]

@@ -9,7 +9,10 @@
      trafficLightPosition in tauri.conf.json, centered on the tab bar, and the strip ends
      where the first device row's margin brings it level with the bottom of the tab bar. */
   --layout-titlebar-height: 30px;
+  /* How far the traffic lights reach into the panel when the sidebar is on the right. */
+  --layout-traffic-lights-width: 72px;
   --layout-content-width: 800px;
+  --panel-opacity: 100%;
   --grain: 0.5;
   --gradient-lift: 50%;
   --gradient-tint: 6%;
@@ -41,11 +44,13 @@ body,
   height: 100%;
 }
 
-/* Behind the sidebar and the gaps around the panel. Mostly a change in lightness between the
+/* Behind the sidebar and the gaps around the panel. The config's appearance.background layers
+   when it has any, or else tectr's own gradient: mostly a change in lightness between the
    theme's own surfaces, with only a hint of accent, since a stronger tint stops matching the
    neutral panel. On body, so the grain in #root's own layer paints over it. */
 body {
-  background: linear-gradient(
+  background-color: var(--color-surface-base);
+  background-image: var(--background-layers, linear-gradient(
     170deg,
     color-mix(
       in oklab,
@@ -53,7 +58,7 @@ body {
       color-mix(in oklab, var(--gradient-surface) var(--gradient-lift), var(--color-surface-base))
     ),
     color-mix(in oklab, var(--color-text-primary) var(--gradient-shade), var(--color-surface-base))
-  );
+  ));
   color: var(--color-text-primary);
   font: var(--text-body);
   font-feature-settings: "cv11", "ss03";

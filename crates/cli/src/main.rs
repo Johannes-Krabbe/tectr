@@ -1124,6 +1124,13 @@ fn print_status(engine: &Engine) {
             continue;
         };
         println!("{} ({connection}) {}", state.machine.name, device.url);
+        // What the device's daemon.lua sets can't be changed from here, so it's said up front.
+        if !state.config.locked.is_empty() {
+            println!("  set in daemon.lua: {}", state.config.locked.join(", "));
+        }
+        for problem in &state.config.problems {
+            println!("  daemon.lua: {problem}");
+        }
         if let Some(line) = mcp::status_line(state) {
             println!("  {line}");
         }

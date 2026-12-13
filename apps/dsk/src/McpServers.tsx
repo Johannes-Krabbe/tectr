@@ -43,7 +43,7 @@ import { isOnline } from "./model";
 import { Sheet } from "./Sheets";
 import { Icon } from "./ui/Icon";
 import { type MenuGroups, MenuButton, RightClickMenu } from "./ui/Menu";
-import { SettingRow, SettingsGroupBox, SettingsPage } from "./ui/SettingsPage";
+import { SettingRow, SettingsGroupBox } from "./ui/Rows";
 
 /** Requests about servers and their profiles, each one's progress and last error kept by the
  * ID of what it's about. */
@@ -554,10 +554,9 @@ export function McpSettings({ device }: { device: Device }) {
 
   return (
     <>
-      <SettingsPage error={importError}>
-        {!online && <p className="settings-note">This device is offline</p>}
-        <SettingsGroupBox
-          title="Servers"
+      {importError && <p className="error settings-problem">{importError}</p>}
+      <SettingsGroupBox
+          title="MCP servers"
           actions={
             <>
               {/* With nothing set up yet, bringing over what the agents already had is the first step. */}
@@ -604,7 +603,6 @@ export function McpSettings({ device }: { device: Device }) {
             {connectorRows.map(row)}
           </RightClickMenu>
         </SettingsGroupBox>
-      </SettingsPage>
       {form?.kind === "edit" && machineId && (
         <McpServerSheet
           machineId={machineId}

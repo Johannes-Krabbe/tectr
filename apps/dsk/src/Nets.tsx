@@ -1,10 +1,10 @@
 import type { ReactNode } from "react";
 import type { Device, NetMember, NetView } from "./engine";
-import { connectionProblem, isOnline } from "./model";
+import { connectionProblem } from "./model";
 import { isLoopback } from "./pathInput";
 import { Icon } from "./ui/Icon";
 import { MenuButton } from "./ui/Menu";
-import { SettingRow, SettingsGroupBox, SettingsPage } from "./ui/SettingsPage";
+import { SettingRow, SettingsGroupBox } from "./ui/Rows";
 
 function status(device: Device): string {
   switch (device.connection.state) {
@@ -30,9 +30,10 @@ export function memberDevice(devices: Device[], net: NetView, member: NetMember)
   return devices.find((d) => d.url === `net://${member.key}`);
 }
 
-/** Every net this app is in, with its members, and this machine's own daemon while it's in
- * none. Each daemon's own settings are a click away. */
-export function DevicesSettings({
+/** The nets a device is in, with their members, on the device's page. This machine's page
+ * also offers to start or join one while it's in none. Each member's page is a click away. */
+export function NetSettings({
+  device,
   devices,
   nets,
   onCreateNet,
@@ -41,6 +42,7 @@ export function DevicesSettings({
   onRemove,
   onOpen,
 }: {
+  device: Device;
   devices: Device[];
   nets: NetView[];
   /** Undefined unless this machine's daemon is reachable and in no net. */
@@ -52,32 +54,39 @@ export function DevicesSettings({
   onRemove: (net: NetView, member: NetMember) => void;
   onOpen: (device: Device) => void;
 }) {
-  const local = devices.find((d) => isLoopback(d.url));
+  const local = isLoopback(device.url) ? device : undefined;
   const problem = local?.state?.net?.problem;
+  // The nets that have this device as a member.
+  const shown = nets.filter((net) =>
+    net.members.some((member) => memberDevice(devices, net, member) === device),
+  );
 
-  const row = (device: Device, label: string, meta: string, menu?: ReactNode) => (
+  const row = (member: Device, label: string, meta: string, menu?: ReactNode) => (
     <SettingRow
-      key={device.url}
+      key={member.url}
       label={label}
-      detail={connectionProblem(device)}
+      detail={connectionProblem(member)}
       meta={<span className="meta">{meta}</span>}
       quiet={menu}
     >
-      <button
-        className="button small"
-        disabled={!isOnline(device) || device.state === null}
-        onClick={() => onOpen(device)}
-      >
-        Settings
-      </button>
+      {/* This page is the device's own, so only the others have somewhere to go. */}
+      {member !== device && (
+        <button
+          className="button small"
+          disabled={member.state === null}
+          onClick={() => onOpen(member)}
+        >
+          Open
+        </button>
+      )}
     </SettingRow>
   );
 
   return (
-    <SettingsPage>
-      {(nets.length === 0 || (local && !local.state?.net)) && (
+    <>
+      {local && !local.state?.net && (
         <SettingsGroupBox
-          title={local ? "This machine" : "Nets"}
+          title="Net"
           actions={
             <>
               {onJoinNet && (
@@ -93,11 +102,10 @@ export function DevicesSettings({
             </>
           }
         >
-          {local && row(local, local.state?.machine.name ?? local.url, `Not in a net, ${status(local)}`)}
-          {!local && <p className="settings-note">Not in a net</p>}
+          <p className="settings-note">Not in a net</p>
         </SettingsGroupBox>
       )}
-      {nets.map((net) => {
+      {shown.map((net) => {
         const add = onAddDevice(net);
         return (
           <SettingsGroupBox
@@ -147,6 +155,6 @@ export function DevicesSettings({
           </SettingsGroupBox>
         );
       })}
-    </SettingsPage>
+    </>
   );
 }

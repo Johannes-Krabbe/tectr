@@ -53,6 +53,20 @@ button:disabled {
   height: 100vh;
 }
 
+/* appearance.layout.sidebar_side: the sidebar on the right. The traffic lights stay at the
+   window's left, so they're over the panel now, and the tabs start after them. */
+:root[data-sidebar-side="right"] .app {
+  grid-template-columns: minmax(0, 1fr) var(--layout-sidebar-width);
+}
+:root[data-sidebar-side="right"] .side { grid-column: 2; grid-row: 1; }
+:root[data-sidebar-side="right"] .main {
+  grid-column: 1;
+  grid-row: 1;
+  margin: var(--space-sm) 0 var(--space-sm) var(--space-sm);
+}
+:root[data-sidebar-side="right"] .tabs,
+:root[data-sidebar-side="right"] .head { padding-left: var(--layout-traffic-lights-width); }
+
 /* Film grain over the background gradient, so it shows behind the sidebar and in the gaps
    around the panel, which covers it. The noise is a mask over the text color rather than an image with
    its own colors, so it reads on every theme: light specks on dark ones, dark on light.
@@ -147,8 +161,7 @@ button:disabled {
 }
 
 /* Sidebar */
-.side,
-.settings-side {
+.side {
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -231,39 +244,20 @@ button.row:hover { background: var(--color-surface-raised); }
 
 /* The theme's fills are opaque and would sit on the gradient as gray patches, so the sidebars
    shade with the text color instead, which reads on any tint. */
-:is(.side, .settings-side) {
+.side {
   --side-hover: color-mix(in oklab, var(--color-text-primary) 6%, transparent);
   --side-current: color-mix(in oklab, var(--color-text-primary) 10%, transparent);
 }
-:is(.side, .settings-side) :is(button.row:hover, .row.workspace:hover:not(.current), .row.clone:hover):not(:focus-visible),
-:is(.side, .settings-side) :is(.add, .gear, .icon-button):is(:hover:not(:disabled), [data-popup-open]) {
+.side :is(button.row:hover, .row.workspace:hover:not(.current), .row.clone:hover):not(:focus-visible),
+.side :is(.add, .icon-button):is(:hover:not(:disabled), [data-popup-open]) {
   background: var(--side-hover);
 }
-:is(.side, .settings-side) .row.current { background: var(--side-current); }
+.side .row.current { background: var(--side-current); }
 
 /* The list has the keyboard. */
-.side .row:focus-visible,
-.settings-side .row:focus-visible { background: var(--color-accent-tint); }
+.side .row:focus-visible { background: var(--color-accent-tint); }
 
-.settings-side-heading {
-  flex: none;
-  padding: var(--space-sm) var(--space-sm) 0;
-  font: var(--text-heading);
-  font-size: calc(13.5 * var(--unit));
-}
-
-/* Whose settings a run of sections are: this app's, or one device's. */
-.side-group {
-  margin-top: var(--space-md);
-  padding: var(--space-xs) var(--space-sm);
-  overflow: hidden;
-  color: var(--color-text-tertiary);
-  font: var(--text-meta);
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
-/* Under the tree: settings, and a menu for what isn't about one topic. */
+/* Under the tree: the config, and a menu for what isn't about one topic. */
 .side-foot {
   flex: none;
   display: flex;
@@ -279,7 +273,6 @@ button.row:hover { background: var(--color-surface-raised); }
 }
 
 .add,
-.gear,
 .icon-button {
   flex: none;
   display: inline-flex;
@@ -292,19 +285,15 @@ button.row:hover { background: var(--color-surface-raised); }
 }
 
 .add:hover:not(:disabled),
-.gear:hover:not(:disabled),
 .icon-button:hover:not(:disabled),
 .icon-button[data-popup-open] {
   background: var(--color-surface-control-hover);
   color: var(--color-text-primary);
 }
 
-.row .add,
-.row .gear { visibility: hidden; }
+.row .add { visibility: hidden; }
 .row:hover .add,
-.row:hover .gear,
-.row:focus-visible .add,
-.row:focus-visible .gear { visibility: visible; }
+.row:focus-visible .add { visibility: visible; }
 
 /* Main panel */
 .main {
@@ -314,7 +303,8 @@ button.row:hover { background: var(--color-surface-raised); }
   min-height: 0;
   margin: var(--space-sm) var(--space-sm) var(--space-sm) 0;
   overflow: hidden;
-  background: var(--color-surface-panel);
+  /* appearance.layout.panel_opacity lets the background show through. */
+  background: color-mix(in oklab, var(--color-surface-panel) var(--panel-opacity), transparent);
   border: 1px solid var(--color-line-subtle);
   border-radius: var(--radius-lg);
   /* Lifts the panel off the background gradient around it. The soft layer needs room to fade,
@@ -1547,6 +1537,31 @@ button.activity-line:hover { color: var(--color-text-secondary); }
 }
 
 .main-error { padding: var(--space-xs) var(--space-lg); }
+
+/* What's wrong with the config, above whatever the panel shows. */
+.config-problems {
+  display: flex;
+  flex: none;
+  align-items: flex-start;
+  gap: var(--space-sm);
+  padding: var(--space-xs) var(--space-lg);
+  border-bottom: 1px solid var(--color-line-subtle);
+}
+.config-problems-list {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-2xs);
+  min-width: 0;
+  max-height: 40vh;
+  overflow-y: auto;
+}
+.config-problem {
+  color: var(--color-status-failed);
+  font: var(--text-meta);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 
 /* What's keeping the shown topic's device from answering, above its pane. */
 .main-notice {

@@ -20,14 +20,16 @@ interface Props {
   view: View | null;
   onView: (view: View | null) => void;
   onPreview: (view: View | null) => void;
-  /** What's about every topic at once, behind the button next to Settings. */
+  /** What's about every topic at once and the config, behind the button next to Config. */
   appMenu: MenuGroups;
   /** What a right click on a topic offers. */
   topicMenu: (machineId: string, topicId: string) => MenuGroups;
   /** What a right click on a workspace offers. */
   workspaceMenu: (machineId: string, workspaceId: string) => MenuGroups;
-  onSettings: (machineId: string) => void;
-  onAppSettings: () => void;
+  /** Opens the config file. */
+  onConfig: () => void;
+  /** How many problems the config has, which its row shows. */
+  configProblems: number;
   onAddWorkspace: (device: Device) => void;
   onNewTopic: (device: Device, workspace: Workspace) => void;
 }
@@ -43,8 +45,7 @@ function viewOf(row: HTMLElement): View | null {
 }
 
 /** Walks every row marked `data-nav`, opening what it lands on while the sidebar keeps the
- * keyboard. Confirming never opens settings, which only their own key does. Adding is handled
- * in App. */
+ * keyboard. Adding is handled in App. */
 function onSidebarKey(event: KeyboardEvent<HTMLElement>, onPreview: (view: View | null) => void) {
   // A menu opened from here is drawn elsewhere on the page, but its keys still come up
   // through here, and they're the menu's.
@@ -98,8 +99,8 @@ export function Sidebar({
   appMenu,
   topicMenu,
   workspaceMenu,
-  onSettings,
-  onAppSettings,
+  onConfig,
+  configProblems,
   onAddWorkspace,
   onNewTopic,
 }: Props) {
@@ -134,20 +135,6 @@ export function Sidebar({
                 <span className={`dot ${online ? "" : "off"}`} />
                 <span className="name">{name}</span>
                 {meta && <span className={meta.alert ? "meta alert" : "meta"}>{meta.text}</span>}
-                <button
-                  className="gear"
-                  disabled={!online}
-                  tabIndex={-1}
-                  title={online ? "Device settings" : `${name} is offline`}
-                  aria-label={`Settings for ${name}`}
-                  onClick={(event) => {
-                    // The row behind it opens the device's page.
-                    event.stopPropagation();
-                    if (machineId) onSettings(machineId);
-                  }}
-                >
-                  <Icon name="settings" />
-                </button>
                 <button
                   className="add"
                   disabled={!online}
@@ -270,15 +257,17 @@ export function Sidebar({
         })}
       </RightClickMenu>
       <div className="side-foot">
-        <button className="row" title={titled("Settings", "global.settings")} onClick={onAppSettings}>
-          <span className="name">Settings</span>
+        <button className="row" title="Open the config, client.lua" onClick={onConfig}>
+          <span className="name">Config</span>
+          {configProblems > 0 && (
+            <span className="meta alert">
+              {configProblems === 1 ? "1 problem" : `${configProblems} problems`}
+            </span>
+          )}
         </button>
-        {/* Only there while it has something to do, like a request waiting. */}
-        {appMenu.length > 0 && (
-          <MenuButton label="More actions" className="icon-button" groups={appMenu}>
-            <Icon name="more" />
-          </MenuButton>
-        )}
+        <MenuButton label="More actions" className="icon-button" groups={appMenu}>
+          <Icon name="more" />
+        </MenuButton>
       </div>
     </aside>
   );

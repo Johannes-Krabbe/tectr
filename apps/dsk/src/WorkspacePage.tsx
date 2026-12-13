@@ -39,7 +39,7 @@ import { homeShort, isOnline, STATE_LABEL, tabsOf, topicState } from "./model";
 import { Icon } from "./ui/Icon";
 import { MenuButton, type MenuGroups, RightClickMenu } from "./ui/Menu";
 import { Choice, Picker } from "./ui/Picker";
-import { onRowKeys, SettingRow, Switch, useRovingList } from "./ui/SettingsPage";
+import { onRowKeys, SettingRow, Switch, useRovingList } from "./ui/Rows";
 import { StatusIcon } from "./ui/StatusIcon";
 
 type PageRow =

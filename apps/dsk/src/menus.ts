@@ -58,21 +58,33 @@ export function workspaceItems(): ActionItem<WorkspaceItemId>[][] {
   ];
 }
 
-export type AppItemId = "next" | "mark-all-read";
+export type AppItemId =
+  | "next"
+  | "mark-all-read"
+  | "join-net"
+  | "open-config"
+  | "reveal-config";
 
-/** What's about every topic at once. Only what would do something right now is there, so with
- * nothing waiting or unread there's nothing, and the menu isn't shown. Nets are in Settings,
- * closed workspaces on their device's page, and archived topics on their workspace's page. */
+/** What's about every topic at once, and the app itself. Topic items are only there while they
+ * would do something, like a request waiting. Joining a net is here only when no device page
+ * offers it, which is when there's no daemon on this machine. */
 export function appItems(now: {
   /** Requests waiting on reachable devices. */
   requests: number;
   /** Topics with something unread. */
   unread: number;
+  /** This app can join a net, and no device page offers it. */
+  canJoinNet: boolean;
 }): ActionItem<AppItemId>[][] {
   const topics: ActionItem<AppItemId>[] = [];
   if (now.requests > 0) topics.push({ id: "next", label: "Next request", key: "global.next_request" });
   if (now.unread > 0) topics.push({ id: "mark-all-read", label: "Mark every topic read" });
-  return [topics];
+  const nets: ActionItem<AppItemId>[] = now.canJoinNet ? [{ id: "join-net", label: "Join a net..." }] : [];
+  const config: ActionItem<AppItemId>[] = [
+    { id: "open-config", label: "Open config" },
+    { id: "reveal-config", label: "Show the config folder" },
+  ];
+  return [topics, nets, config];
 }
 
 /** Gives every item what runs it. The record has to cover every ID, so an item can't be added

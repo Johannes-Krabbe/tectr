@@ -15,6 +15,7 @@ publish = false
 protocol = { path = "crates/protocol" }
 engine = { path = "crates/engine" }
 settings = { path = "crates/settings" }
+lua = { path = "crates/lua" }
 daemon = { path = "crates/daemon" }
 highlight = { path = "crates/highlight" }
 net = { path = "crates/net" }
@@ -27,6 +28,8 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 # Only the types agents take, for the daemon's thumbnails.
+# Lua 5.4, built from source, for the desktop app's config file.
+mlua = { version = "0.12", features = ["lua54", "vendored", "send"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 # Rustls rather than the system's TLS, so a daemon on Linux needs no OpenSSL.
 # Signing net entries and the keys members prove over TLS. Ring rather than aws-lc-rs,

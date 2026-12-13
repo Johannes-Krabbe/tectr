@@ -67,6 +67,14 @@ async fn run() -> Result<()> {
         config.worktrees = home.join("Developer").join("worktrees");
     }
     config.cli = cli_beside_daemon();
+    // Next to the desktop app's client.lua, with the channel's folder keeping dev apart.
+    if let Some(home) = dirs::home_dir() {
+        config.config_file = Some(
+            home.join(".config")
+                .join(Channel::current().dir_name())
+                .join("daemon.lua"),
+        );
+    }
     for agent in &args.agents {
         let (name, launcher) = parse_agent(agent)?;
         config.agents.insert(name, launcher);

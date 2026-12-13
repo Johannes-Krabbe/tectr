@@ -921,6 +921,7 @@ mod tests {
             net: None,
             join_requests: vec![],
             clones: vec![],
+            config: Default::default(),
         };
         state.mcp_servers = vec![
             server(

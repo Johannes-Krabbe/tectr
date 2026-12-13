@@ -1,5 +1,6 @@
 // Every key the app responds to goes through here, so it can be changed in
-// ~/.config/tectr/dsk.toml. The file and its defaults belong to crates/settings.
+// ~/.config/tectr/client.lua. The config and its defaults belong to crates/settings, which also
+// runs what the config does when things happen: `tectr.on` handlers and `tectr.bind` keys.
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -9,14 +10,10 @@ import { inTerminal } from "./keys";
 import { showToast, TOAST_SECONDS } from "./toast";
 import {
   type Appearance,
-  type AppearancePreview,
-  type AppearanceValue,
-  type InstalledFont,
-  previewAppearance,
-  previewedTheme,
+  clearToggles,
   showAppearance,
   shownValue,
-  systemIsDark,
+  toggleValue,
 } from "./appearance";
 import {
   type Binding,
@@ -52,7 +49,6 @@ export type ActionId =
   | "nav.center"
   | "nav.confirm"
   | "nav.back"
-  | "global.settings"
   | "global.new_tab"
   | "global.next_request"
   | "global.interrupt"
@@ -166,66 +162,122 @@ export type ActionId =
   | "picker.confirm"
   | "picker.cancel"
   | "mcp_form.save"
-  | "sections.up"
-  | "sections.down"
-  | "sections.first"
-  | "sections.last"
-  | "sections.open"
-  | "sections.close"
-  | "settings.up"
-  | "settings.down"
-  | "settings.first"
-  | "settings.last"
-  | "settings.decrease"
-  | "settings.increase"
-  | "settings.edit"
-  | "settings.back"
-  | "recorder.save"
-  | "recorder.cancel";
+  | "rows.up"
+  | "rows.down"
+  | "rows.first"
+  | "rows.last"
+  | "rows.decrease"
+  | "rows.increase"
+  | "rows.edit";
+
+/** A key the config bound with `tectr.bind`, by its position. */
+export type BindId = `bind.${number}`;
+
+/** What the config can listen to with `tectr.on`. */
+export type ConfigEvent = "scheme" | "focus" | "session" | "window";
 
 export interface KeyAction {
   id: ActionId;
-  group: string;
-  label: string;
   bindings: Binding[];
-  customized: boolean;
-  inherits: ActionId | null;
-  repeat: boolean;
-}
-
-export interface KeyGroup {
-  id: string;
-  title: string;
 }
 
 export interface Settings {
   path: string;
   appearance: Appearance;
-  groups: KeyGroup[];
   keybinds: KeyAction[];
   sequence_timeout_ms: number;
+  /** Keys from `tectr.bind`, in order. */
+  binds: string[];
+  /** What the config has handlers for. */
+  events: ConfigEvent[];
   problems: string[];
+}
+
+/** What a handler or a bound key did. */
+export interface Outcome {
+  settings: Settings | null;
+  actions: string[];
+  notices: string[];
 }
 
 export const MAC = /mac/i.test(navigator.platform);
 
 let current: Settings | null = null;
-let actions = new Map<ActionId, KeyAction>();
+let actions = new Map<ActionId | BindId, Pick<KeyAction, "bindings">>();
 const subscribers = new Set<() => void>();
 
 function apply(next: Settings) {
   current = next;
-  actions = new Map(next.keybinds.map((action) => [action.id, action]));
+  actions = new Map<ActionId | BindId, Pick<KeyAction, "bindings">>(
+    next.keybinds.map((action) => [action.id, action]),
+  );
+  next.binds.forEach((key, index) => {
+    actions.set(`bind.${index}`, { bindings: [{ key, hold_ms: 0, repeat: false }] });
+  });
   showAppearance(next.appearance);
   for (const notify of subscribers) notify();
 }
 
-/** Reads the settings, and follows the file from then on. It listens before reading, so
+/** Something about the config changed that the settings themselves don't show. */
+function changed() {
+  if (current) current = { ...current };
+  for (const notify of subscribers) notify();
+}
+
+/** Runs whenever the config was read again, after it applies. */
+const reloadListeners = new Set<() => void>();
+
+export function onConfigReload(listener: () => void): () => void {
+  reloadListeners.add(listener);
+  return () => reloadListeners.delete(listener);
+}
+
+/** Reads the settings, and follows the config from then on. It listens before reading, so
  * no change is missed. */
 export async function startSettings() {
-  await listen<Settings>("settings-changed", (event) => apply(event.payload));
+  await listen<Settings>("settings-changed", (event) => {
+    // The config decides again, over anything a menu changed meanwhile.
+    clearToggles();
+    apply(event.payload);
+    for (const listener of reloadListeners) listener();
+  });
+  await listen<string[]>("config-toasts", (event) => {
+    for (const text of event.payload) notify(text);
+  });
   apply(await invoke<Settings>("settings"));
+  for (const text of await invoke<string[]>("config_toasts")) notify(text);
 }
+
+/** Whether the config listens to an event, so nothing is sent that nobody hears. */
+export const handles = (event: ConfigEvent) => current?.events.includes(event) ?? false;
+
+/** Applies what a handler did: its settings, and its toasts. Its actions are the caller's
+ * to run, since only the app knows how. */
+function applyOutcome(outcome: Outcome): string[] {
+  if (outcome.settings) apply(outcome.settings);
+  for (const text of outcome.notices) notify(text);
+  return outcome.actions;
+}
+
+/** Tells the config something happened. Returns the global actions it asked for. */
+export async function sendEvent(event: ConfigEvent, context: unknown): Promise<string[]> {
+  if (!handles(event)) return [];
+  return applyOutcome(await invoke<Outcome>("config_event", { event, context }));
+}
+
+/** Runs what the config bound to a key. Returns the global actions it asked for. */
+export async function runBind(index: number, context: unknown): Promise<string[]> {
+  return applyOutcome(await invoke<Outcome>("config_key", { index, context }));
+}
+
+/** How many keys the config bound. */
+export const bindCount = () => current?.binds.length ?? 0;
+
+/** Rejects with a message written to be shown as is. */
+export const openConfig = () => invoke<void>("open_config");
+
+/** Rejects with a message written to be shown as is. */
+export const revealConfig = () => invoke<void>("reveal_config");
 
 /** The settings, kept current. Null only until the first read comes back. */
 export function useSettings(): Settings | null {
@@ -238,39 +290,22 @@ export function useSettings(): Settings | null {
   );
 }
 
-/** Rejects with a message written to be shown as is. */
-export async function saveBindings(id: ActionId, bindings: Binding[]) {
-  apply(await invoke<Settings>("set_keybind", { id, bindings }));
-}
-
-export async function resetBindings(id: ActionId) {
-  apply(await invoke<Settings>("reset_keybind", { id }));
-}
-
-/** Rejects with a message written to be shown as is. */
-export async function saveAppearance(id: string, value: AppearanceValue) {
-  apply(await invoke<Settings>("set_appearance", { id, value }));
-}
-
-export async function resetAppearance(id: string) {
-  apply(await invoke<Settings>("reset_appearance", { id }));
+function toggle(id: string, value: boolean | string) {
+  toggleValue(id, value);
+  changed();
 }
 
 export const showsSteps = () => shownValue("conversation.steps") === "shown";
 
-/** Rejects with a message written to be shown as is. */
-export const toggleSteps = () =>
-  saveAppearance("conversation.steps", showsSteps() ? "folded" : "shown");
+export const toggleSteps = () => toggle("conversation.steps", showsSteps() ? "folded" : "shown");
 
 export const diffWraps = () => shownValue("diff.wrap") === true;
 
-/** Rejects with a message written to be shown as is. */
-export const toggleDiffWrap = () => saveAppearance("diff.wrap", !diffWraps());
+export const toggleDiffWrap = () => toggle("diff.wrap", !diffWraps());
 
 export const diffShowsFiles = () => shownValue("diff.file_list") !== false;
 
-/** Rejects with a message written to be shown as is. */
-export const toggleDiffFiles = () => saveAppearance("diff.file_list", !diffShowsFiles());
+export const toggleDiffFiles = () => toggle("diff.file_list", !diffShowsFiles());
 
 /** What a new diff compares. */
 export const diffDefaultScope = (): "uncommitted" | "branch" =>
@@ -281,23 +316,6 @@ export const notify = (text: string) =>
   showToast(text, Number(shownValue("general.toast_duration") ?? TOAST_SECONDS));
 
 export const vimOn = () => shownValue("vim.enabled") === true;
-
-/** Rejects with a message written to be shown as is. */
-export const toggleVim = () => saveAppearance("vim.enabled", !vimOn());
-
-let triedTheme: string | null = null;
-
-/** Tries out a value everywhere it shows, including the window behind the page, without saving it.
- * Null goes back to the settings. */
-export function tryAppearance(preview: AppearancePreview | null) {
-  previewAppearance(preview);
-  const theme = current && previewedTheme(current.appearance, systemIsDark(), preview);
-  if (theme === triedTheme) return;
-  triedTheme = theme;
-  void invoke("try_window_theme", { theme });
-}
-
-export const loadInstalledFonts = () => invoke<InstalledFont[]>("installed_fonts");
 
 /** How an action's first key is shown, or undefined when it has none. */
 export function keysLabel(id: ActionId): string | undefined {
@@ -369,7 +387,7 @@ const stateOf = (key: string, event: KeyPress) =>
 /** Whether a key can fire from a text field at all. A key that types only does in the
  * contexts made for it, and never as part of a sequence, because the first key would have
  * to be held back from the text box to find out. */
-function worksWhileTyping(key: string, id: ActionId): boolean {
+function worksWhileTyping(key: string, id: ActionId | BindId): boolean {
   if (!key.split(" ").some(isBareChord)) return true;
   return !isSequence(key) && TEXT_CONTEXTS.has(id.split(".")[0]);
 }
@@ -378,7 +396,7 @@ function worksWhileTyping(key: string, id: ActionId): boolean {
  * those that don't type, like the arrows. */
 type InBox = { typing: boolean };
 
-function bindingFor(event: KeyEventLike, id: ActionId, inBox?: InBox): Match | undefined {
+function bindingFor(event: KeyEventLike, id: ActionId | BindId, inBox?: InBox): Match | undefined {
   // A focused button already answers to these, and that has to keep working for
   // people moving through buttons with the keyboard.
   const onButton =
@@ -402,14 +420,6 @@ function bindingFor(event: KeyEventLike, id: ActionId, inBox?: InBox): Match | u
     if (state === "prefix") waiting ??= { binding, state };
   }
   return waiting;
-}
-
-let recording = false;
-
-/** While a shortcut is being recorded, no key does what it normally does. */
-export function pauseKeys(on: boolean) {
-  recording = on;
-  forgetPressed();
 }
 
 let holdTimer: ReturnType<typeof setTimeout> | undefined;
@@ -453,11 +463,11 @@ const nativeOf = (event: KeyEventLike) =>
  * Keys sent by `remapNative` aren't people pressing them, so they pass straight through. */
 export function act(
   event: KeyEventLike,
-  id: ActionId,
+  id: ActionId | BindId,
   run: () => void,
   inBox?: InBox,
 ): boolean {
-  if (recording || !event.isTrusted || claimed === nativeOf(event)) return false;
+  if (!event.isTrusted || claimed === nativeOf(event)) return false;
   const match = bindingFor(event, id, inBox);
   if (!match) return false;
   event.preventDefault();
@@ -483,20 +493,11 @@ export function claim(event: KeyEventLike) {
   forgetPressed();
 }
 
-/** Whether a press completes one of an action's keys, for screens that run it themselves. */
-export function matches(event: KeyEventLike, id: ActionId): boolean {
-  return actions.get(id)?.bindings.some((binding) => stateOf(binding.key, event) === "full") ?? false;
-}
-
-export function recordedChord(event: KeyPress): string | null {
-  return chordOf(event, MAC);
-}
-
 /** Puts a Base UI list or dialog under the settings. It understands only its own keys, so
  * a bound key is sent on as the one it expects, and its own key does nothing if it's no
  * longer bound. Use it while capturing, so nothing inside sees the original press. */
 export function remapNative(event: ReactKeyboardEvent, map: [ActionId, string][]) {
-  if (recording || !event.isTrusted) return;
+  if (!event.isTrusted) return;
   const plain = !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey;
   const target = event.target;
   for (const [id, native] of map) {

@@ -1,9 +1,12 @@
 import { useEffect, useState } from "react";
+import { DeviceSettings } from "./DeviceSettings";
 import {
   type ClosedWorkspace,
   type CommandOutput,
   type Device,
   errorText,
+  type NetMember,
+  type NetView,
   type RepoClone,
   request,
   type Workspace,
@@ -20,10 +23,11 @@ import {
   STATE_LABEL,
   workspaceState,
 } from "./model";
+import { NetSettings } from "./Nets";
 import type { SheetRequest } from "./Sheets";
 import { Icon } from "./ui/Icon";
 import { MenuButton, type MenuGroups, RightClickMenu } from "./ui/Menu";
-import { onRowKeys, SettingRow, useRovingList } from "./ui/SettingsPage";
+import { onRowKeys, SettingRow, useRovingList } from "./ui/Rows";
 import { StatusIcon } from "./ui/StatusIcon";
 import { useNow } from "./ui/useNow";
 
@@ -32,24 +36,39 @@ const counted = (count: number, thing: string) => `${count} ${thing}${count === 
 const closedOn = (ms: number) =>
   new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 
-/** A device's own page: how it is, keeping it awake, its workspaces, and the closed ones, which
- * expand in place under the open ones like a workspace's archived topics. The workspaces are one
- * Tab stop with the arrows moving through them, and each one's menu is a Tab away. */
+/** What the device page's net section needs from the app. */
+export interface NetActions {
+  devices: Device[];
+  nets: NetView[];
+  /** Undefined unless this machine's daemon is reachable and in no net. */
+  onCreateNet: (() => void) | undefined;
+  /** Undefined once this machine's daemon is in a net, since it's in only one. */
+  onJoinNet: (() => void) | undefined;
+  /** Undefined for a net none of whose daemons is online. */
+  onAddDevice: (net: NetView) => (() => void) | undefined;
+  onRemove: (net: NetView, member: NetMember) => void;
+  onOpenDevice: (device: Device) => void;
+}
+
+/** A device's own page: how it is, keeping it awake, its workspaces and the closed ones, which
+ * expand in place under the open ones like a workspace's archived topics, then its settings,
+ * its agents, its MCP servers and its net. The workspaces are one Tab stop with the arrows
+ * moving through them, and each one's menu is a Tab away. */
 export function DevicePage({
   device,
   workspaceMenu,
   onOpenWorkspace,
   onAddWorkspace,
-  onSettings,
   onConfirm,
+  net,
 }: {
   device: Device;
   /** What a workspace offers, for its row's menu and a right click on it. */
   workspaceMenu: (workspaceId: string) => MenuGroups;
   onOpenWorkspace: (workspaceId: string) => void;
   onAddWorkspace: () => void;
-  onSettings: () => void;
   onConfirm: (sheet: SheetRequest) => void;
+  net: NetActions;
 }) {
   const state = device.state;
   const machineId = state?.machine.id;
@@ -139,12 +158,9 @@ export function DevicePage({
     });
   };
 
-  const pageMenu: MenuGroups = [
-    [
-      ...(online ? [{ id: "add-workspace", label: "Add a workspace", run: onAddWorkspace }] : []),
-      { id: "device-settings", label: "Device settings", run: onSettings },
-    ],
-  ];
+  const pageMenu: MenuGroups = online
+    ? [[{ id: "add-workspace", label: "Add a workspace", run: onAddWorkspace }]]
+    : [];
 
   const workspaceRow = (workspace: Workspace, index: number) => {
     const { state: urgent, count } = workspaceState(workspace, online);
@@ -304,9 +320,11 @@ export function DevicePage({
               <KeepAwakeFor device={device} onError={setError} />
             </span>
           )}
-          <MenuButton label={`Actions for ${name}`} className="icon-button" groups={pageMenu}>
-            <Icon name="more" />
-          </MenuButton>
+          {pageMenu.length > 0 && (
+            <MenuButton label={`Actions for ${name}`} className="icon-button" groups={pageMenu}>
+              <Icon name="more" />
+            </MenuButton>
+          )}
         </header>
         {error && <p className="error workspace-error">{error}</p>}
         <section className="workspace-section">
@@ -354,6 +372,17 @@ export function DevicePage({
           </button>
           {closedOpen && online && closedRows()}
         </section>
+        <DeviceSettings device={device} />
+        <NetSettings
+          device={device}
+          devices={net.devices}
+          nets={net.nets}
+          onCreateNet={net.onCreateNet}
+          onJoinNet={net.onJoinNet}
+          onAddDevice={net.onAddDevice}
+          onRemove={net.onRemove}
+          onOpen={net.onOpenDevice}
+        />
       </div>
     </div>
   );

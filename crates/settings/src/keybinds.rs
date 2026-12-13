@@ -1,4 +1,4 @@
-//! The `[keybinds]` section: every action the app has a key for, and how the file
+//! The `keybinds` section: every action the app has a key for, and how the config
 //! changes them.
 //!
 //! This table is the only place defaults live. The UI asks for the resolved result,
@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
-use toml_edit::{Array, InlineTable, Item, Table, Value};
+use toml_edit::{Item, Value};
 
 pub const GROUPS: &[Group] = &[
     Group {
@@ -91,19 +91,9 @@ pub const GROUPS: &[Group] = &[
         about: "In the form for adding or editing an MCP server. Enter in a box of lines adds a line.",
     },
     Group {
-        id: "sections",
-        title: "Settings sections",
-        about: "While the list of sections in settings has the keyboard.",
-    },
-    Group {
-        id: "settings",
-        title: "Settings",
-        about: "On a page of settings, and on a workspace's page. Enter does what clicking the row's control does.",
-    },
-    Group {
-        id: "recorder",
-        title: "Recording a shortcut",
-        about: "After pressing a new shortcut in settings.",
+        id: "rows",
+        title: "Pages of rows",
+        about: "On a device's or a workspace's page. Enter does what clicking the row's control does.",
     },
 ];
 
@@ -200,7 +190,6 @@ pub const ACTIONS: &[Action] = &[
     once("nav.center", "Center the current item", &["z z"]),
     once("nav.confirm", "Confirm", &["enter"]),
     once("nav.back", "Go back", &["escape"]),
-    once("global.settings", "Open settings", &["mod+,"]),
     once("global.new_tab", "New tab", &["mod+t"]),
     once("global.next_request", "Next permission request", &["mod+j"]),
     once("global.interrupt", "Interrupt the agent", INTERRUPT),
@@ -402,34 +391,25 @@ pub const ACTIONS: &[Action] = &[
     follows("picker.confirm", "Choose", "nav.confirm"),
     follows("picker.cancel", "Close", "nav.back"),
     once("mcp_form.save", "Save, from any field", &["mod+enter"]),
-    follows("sections.up", "Previous section", "nav.up"),
-    follows("sections.down", "Next section", "nav.down"),
-    follows("sections.first", "First section", "nav.first"),
-    follows("sections.last", "Last section", "nav.last"),
-    follows("sections.open", "Go into the section", "nav.right"),
-    follows("sections.close", "Close settings", "nav.back"),
-    follows("settings.up", "Move up", "nav.up"),
-    follows("settings.down", "Move down", "nav.down"),
-    follows("settings.first", "Go to the first row", "nav.first"),
-    follows("settings.last", "Go to the last row", "nav.last"),
+    follows("rows.up", "Move up", "nav.up"),
+    follows("rows.down", "Move down", "nav.down"),
+    follows("rows.first", "Go to the first row", "nav.first"),
+    follows("rows.last", "Go to the last row", "nav.last"),
     follows(
-        "settings.decrease",
+        "rows.decrease",
         "Lower the value, or the previous choice",
         "nav.left",
     ),
     follows(
-        "settings.increase",
+        "rows.increase",
         "Raise the value, or the next choice",
         "nav.right",
     ),
     follows(
-        "settings.edit",
+        "rows.edit",
         "Switch it, open its choices, or start typing",
         "nav.confirm",
     ),
-    follows("settings.back", "Back to the sections", "nav.back"),
-    once("recorder.save", "Save", &["enter"]),
-    once("recorder.cancel", "Cancel", &["escape"]),
 ];
 
 /// Pairs of contexts that are live at the same time. Everything not listed is only
@@ -444,8 +424,7 @@ const SHARED_WITH_GLOBAL: &[&str] = &[
     "diff_search",
     "commit",
     "new_topic",
-    "sections",
-    "settings",
+    "rows",
 ];
 // The new workspace step is only checked against itself: its Tab is the path step's Complete,
 // and the two steps are never on screen together.
@@ -493,7 +472,7 @@ const MAX_SEQUENCE: usize = 4;
 
 /// How long a sequence waits for its next key, the same as Vim's `timeoutlen`.
 pub const DEFAULT_SEQUENCE_TIMEOUT_MS: u32 = 1_000;
-const SEQUENCE_TIMEOUT_KEY: &str = "sequence_timeout_ms";
+pub(crate) const SEQUENCE_TIMEOUT_KEY: &str = "sequence_timeout_ms";
 
 /// The groups whose actions run while typing, as long as the keys don't type anything.
 const TEXT_GROUPS: &[&str] = &[
@@ -507,7 +486,7 @@ const TEXT_GROUPS: &[&str] = &[
 
 /// The longest a key can be required to be held. Long enough for anyone, and short
 /// enough that a typo can't leave an action unreachable.
-const MAX_HOLD_MS: u32 = 10_000;
+pub(crate) const MAX_HOLD_MS: u32 = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Group {
@@ -520,9 +499,9 @@ pub struct Group {
 pub struct Action {
     pub id: &'static str,
     pub label: &'static str,
-    defaults: &'static [&'static str],
-    inherits: Option<&'static str>,
-    repeat: bool,
+    pub(crate) defaults: &'static [&'static str],
+    pub(crate) inherits: Option<&'static str>,
+    pub(crate) repeat: bool,
 }
 
 /// One key for an action, and how it has to be pressed.
@@ -673,7 +652,7 @@ fn canonical_step(step: &str, input: &str) -> Result<String, String> {
 }
 
 /// The form two keys are compared in, where `mod` and what it means here are the same.
-fn effective_key(key: &str) -> String {
+pub(crate) fn effective_key(key: &str) -> String {
     key.split(' ')
         .map(effective_step)
         .collect::<Vec<_>>()
@@ -772,6 +751,10 @@ fn bindings_of(item: &Item, action: &Action) -> Result<Vec<Binding>, String> {
             .collect();
     }
     if let Some(table) = item.as_table_like() {
+        // `{}` in Lua is an empty list as much as an empty table: no key at all.
+        if table.is_empty() {
+            return Ok(Vec::new());
+        }
         return Ok(vec![binding_of_table(table, repeat, id)?]);
     }
     match item.as_value() {
@@ -891,6 +874,31 @@ fn share_keyboard(a: &str, b: &str) -> bool {
         || SHARED.contains(&(b, a))
 }
 
+/// Keys the config bound with `tectr.bind` that an action has too. Bound keys run first,
+/// so the action loses that key wherever both are live.
+pub fn bind_warnings(resolved: &[ResolvedAction], binds: &[String]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for key in binds {
+        let effective = effective_key(key);
+        for action in resolved
+            .iter()
+            .filter(|action| action.group != "nav" && share_keyboard("global", action.group))
+        {
+            if action
+                .bindings
+                .iter()
+                .any(|binding| effective_key(&binding.key) == effective)
+            {
+                warnings.push(format!(
+                    "{key} from tectr.bind is also on {}, which loses it",
+                    action.id
+                ));
+            }
+        }
+    }
+    warnings
+}
+
 /// Keys that can't do what they say. These are warnings: the file is still applied, and
 /// the first action checked wins.
 pub fn warnings(resolved: &[ResolvedAction]) -> Vec<String> {
@@ -954,99 +962,6 @@ pub fn warnings(resolved: &[ResolvedAction]) -> Vec<String> {
         }
     }
     warnings
-}
-
-/// What the UI writes back. The short form when nothing differs from the action's
-/// default, so the file stays pleasant to read.
-pub fn value_of(action: &Action, bindings: &[Binding]) -> Value {
-    let repeat = default_repeat(action);
-    let simple = bindings
-        .iter()
-        .all(|binding| binding.hold_ms == 0 && binding.repeat == repeat);
-    let one = |binding: &Binding| -> Value {
-        if simple {
-            return Value::from(binding.key.as_str());
-        }
-        let mut table = InlineTable::new();
-        table.insert("key", Value::from(binding.key.as_str()));
-        if binding.hold_ms != 0 {
-            table.insert("hold_ms", Value::from(i64::from(binding.hold_ms)));
-        }
-        if binding.repeat != repeat {
-            table.insert("repeat", Value::from(binding.repeat));
-        }
-        Value::InlineTable(table)
-    };
-    if let [only] = bindings {
-        return one(only);
-    }
-    let mut array = Array::new();
-    for binding in bindings {
-        array.push(one(binding));
-    }
-    Value::Array(array)
-}
-
-/// The `[keybinds.*]` tables of the reference file.
-pub fn reference() -> String {
-    let mut out = format!(
-        "[keybinds]\n# How long a sequence waits for its next key, like Vim's timeoutlen.\n{SEQUENCE_TIMEOUT_KEY} = {DEFAULT_SEQUENCE_TIMEOUT_MS}\n\n"
-    );
-    for group in GROUPS {
-        out.push_str(&format!("# {}. {}\n", group.title, group.about));
-        out.push_str(&format!("[keybinds.{}]\n", group.id));
-        for action in ACTIONS
-            .iter()
-            .filter(|action| action.id.split('.').next() == Some(group.id))
-        {
-            let name = action
-                .id
-                .split_once('.')
-                .map_or(action.id, |(_, name)| name);
-            match action.inherits.and_then(find) {
-                Some(nav) => {
-                    let keys = quoted(nav.defaults);
-                    out.push_str(&format!(
-                        "# {name} = {keys} # {}. Follows {}\n",
-                        action.label, nav.id
-                    ));
-                }
-                None => {
-                    let keys = quoted(action.defaults);
-                    let repeats = if action.repeat {
-                        ", repeats when held"
-                    } else {
-                        ""
-                    };
-                    out.push_str(&format!("{name} = {keys} # {}{repeats}\n", action.label));
-                }
-            }
-        }
-        out.push('\n');
-    }
-    out
-}
-
-fn quoted(keys: &[&str]) -> String {
-    let keys: Vec<String> = keys.iter().map(|key| format!("\"{key}\"")).collect();
-    match keys.as_slice() {
-        [only] => only.clone(),
-        many => format!("[{}]", many.join(", ")),
-    }
-}
-
-/// Gets the table at `name` in `parent`, making it if needed, without a header of its own
-/// when only its children have keys.
-pub fn subtable<'a>(parent: &'a mut Table, name: &str) -> Result<&'a mut Table, String> {
-    parent
-        .entry(name)
-        .or_insert_with(|| {
-            let mut table = Table::new();
-            table.set_implicit(true);
-            Item::Table(table)
-        })
-        .as_table_mut()
-        .ok_or_else(|| format!("{name} isn't written as a section, so it can't be edited here"))
 }
 
 #[cfg(test)]

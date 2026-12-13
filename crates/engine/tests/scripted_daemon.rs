@@ -99,6 +99,7 @@ async fn accept(listener: &TcpListener) -> Socket {
                 net: None,
                 join_requests: vec![],
                 clones: vec![],
+                config: Default::default(),
             },
         },
     )

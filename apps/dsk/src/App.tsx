@@ -1,9 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { AgentPane } from "./AgentPane";
-import { AppSettings } from "./AppSettings";
 import { ClonePage } from "./ClonePage";
 import { DevicePage } from "./DevicePage";
-import { DeviceSettings } from "./DeviceSettings";
 import {
   type AgentOption,
   type Approval,
@@ -25,11 +23,20 @@ import {
   useWaiting,
   type Workspace,
 } from "./engine";
+import { onSchemeChange, shownScheme } from "./appearance";
+import { ConfigProblems } from "./ConfigProblems";
 import {
   act,
   type ActionId,
+  bindCount,
   diffDefaultScope,
+  handles,
   keysLabel,
+  onConfigReload,
+  openConfig,
+  revealConfig,
+  runBind,
+  sendEvent,
   showsSteps,
   titled,
   toggleSteps,
@@ -83,12 +90,10 @@ import { TaskPane } from "./TaskPane";
 import { NEW_TAB_STATE, NewTab, type NewTabState, startAgent, type TabChoice } from "./NewTab";
 import { NewTopic } from "./NewTopic";
 import { isLoopback } from "./pathInput";
-import { appSections, settingsGroups } from "./settingsNav";
 import { Sheets, type SheetRequest } from "./Sheets";
 import { Sidebar } from "./Sidebar";
 import { Icon } from "./ui/Icon";
 import { MenuButton, type MenuGroups } from "./ui/Menu";
-import type { SettingsNav } from "./ui/SettingsPage";
 import { Toasts } from "./ui/Toasts";
 import { StatusIcon } from "./ui/StatusIcon";
 import { WorkspacePage } from "./WorkspacePage";
@@ -204,10 +209,6 @@ export function App() {
   devicesNow.current = devices;
 
   const topics = allTopics(devices);
-  const settingsDevice =
-    view?.kind === "device_settings"
-      ? devices.find((d) => d.state?.machine.id === view.machineId)
-      : undefined;
   const entry =
     view?.kind === "topic"
       ? topics.find((t) => t.machineId === view.machineId && t.topic.id === view.topicId)
@@ -441,23 +442,15 @@ export function App() {
     });
   };
 
-  const openSettings = (machineId: string, section?: string) => {
-    preview({ kind: "device_settings", machineId, section });
-  };
+  /** A device's settings, agents and MCP servers are on its page. */
+  const openDevicePage = (machineId: string) => open({ kind: "device", machineId });
 
-  const openAppSettings = (section = navigation.settingsSection) => {
-    preview({ kind: "app_settings", section });
-    // Settings start with the keyboard on their list of sections, rather than wherever it was.
-    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
-  };
-
-  /** The sidebar is back, and that's where settings are usually opened from. */
-  const closeSettings = () => {
-    const back = navigation.beforeSettings;
-    preview(back);
-    const focus = back?.kind === "new_topic" ? focusPane : focusSidebar;
-    focusOnceShown(!isShown(back), () => requestAnimationFrame(focus));
-  };
+  const createNet = localState && !localState.net
+    ? () => void request(localState.machine.id, { command: "create_net" }).catch(reportFailure)
+    : undefined;
+  const joinNet = localState?.net
+    ? undefined
+    : () => setSheet({ kind: "join_net", machineId: localState?.machine.id });
 
   const createTopicIn = (device: Device, workspace: Workspace) => {
     if (!device.state) return;
@@ -569,7 +562,7 @@ export function App() {
     if (!entry || !isOnline(entry.device)) return;
     const { machineId, topic } = entry;
     if (!provider) {
-      openSettings(machineId);
+      openDevicePage(machineId);
       return;
     }
     setError(null);
@@ -904,8 +897,16 @@ export function App() {
   /** What's about every topic at once, with what runs it. */
   const appActions = (): Runnable[][] =>
     withRuns(
-      appItems({ requests: requests.length, unread: unreadTopics.length }),
-      { next: nextRequest, "mark-all-read": markAllRead },
+      // This machine's page offers joining while its daemon is up, so the menu only does when
+      // there's no such page.
+      appItems({ requests: requests.length, unread: unreadTopics.length, canJoinNet: !localDevice && !!joinNet }),
+      {
+        next: nextRequest,
+        "mark-all-read": markAllRead,
+        "join-net": () => joinNet?.(),
+        "open-config": showConfig,
+        "reveal-config": () => void revealConfig().catch(reportFailure),
+      },
     );
 
   const asMenu = (groups: Runnable[][]): MenuGroups =>
@@ -921,7 +922,7 @@ export function App() {
     const steps = {
       id: "toggle-steps",
       label: showsSteps() ? "Fold tool calls" : "Show tool calls",
-      run: () => void toggleSteps().catch(reportFailure),
+      run: toggleSteps,
     };
     return [...groups, [steps]];
   };
@@ -936,53 +937,142 @@ export function App() {
   const workspaceMenu = (machineId: string, workspaceId: string): MenuGroups =>
     asMenu(workspaceActions(machineId, workspaceId));
 
-  // A device that drops off while its settings are open stays in the list until they close.
-  const settingsNav: SettingsNav = {
-    groups: settingsGroups(
-      appSections(settings?.appearance.pages ?? []),
-      devices.flatMap((device) =>
-        device.state && (isOnline(device) || device === settingsDevice)
-          ? [{ machineId: device.state.machine.id, name: device.state.machine.name }]
-          : [],
-      ),
-    ),
-    onGo: show,
-    onClose: closeSettings,
+  /** Every global action and what runs it, for their keys and for the config's tectr.act. */
+  const globalCommands = (): [ActionId, () => void][] => {
+    const moveInWorkspaces = (step: number) => () => {
+      if (entry) moveWorkspace(step);
+      else moveTopic(step);
+    };
+    const commands: [ActionId, () => void][] = [
+      ["global.prev_topic", () => moveTopic(-1)],
+      ["global.next_topic", () => moveTopic(1)],
+      ["global.prev_workspace", moveInWorkspaces(-1)],
+      ["global.next_workspace", moveInWorkspaces(1)],
+      ["global.toggle_sidebar", toggleSidebar],
+      ["global.new_tab", newTab],
+      ["global.next_request", nextRequest],
+      ["global.interrupt", interrupt],
+      ["global.close_tab", () => closeTab()],
+      ["global.prev_tab", () => moveTab(-1)],
+      ["global.next_tab", () => moveTab(1)],
+    ];
+    TAB_ACTIONS.forEach((id, index) => {
+      commands.push([
+        id,
+        () => {
+          const target = tabIds[index];
+          if (entry && target) selectTab(entry.topic.id, target);
+        },
+      ]);
+    });
+    return commands;
   };
+  // What the config asks for arrives after a round trip, by when this render's state is old.
+  const globalCommandsNow = useRef(globalCommands);
+  globalCommandsNow.current = globalCommands;
+
+  /** Runs the global actions the config asked for, once it answers. */
+  const runConfig = (asked: Promise<string[]>) => {
+    asked
+      .then((ids) => {
+        const commands = globalCommandsNow.current();
+        for (const id of ids) commands.find(([known]) => known === id)?.[1]();
+      })
+      .catch(reportFailure);
+  };
+
+  // What the config's focus handlers and bound keys hear about: what's shown right now.
+  const focusMachine = (entry?.device ?? pageDevice)?.state?.machine;
+  const focusWorkspace = entry?.workspace ?? pageWorkspace;
+  const shownTabEntry = tabs.find((tab) => tab.id === shownTabId);
+  const focusContext = {
+    view: view?.kind ?? null,
+    device: focusMachine && { id: focusMachine.id, name: focusMachine.name },
+    workspace: focusWorkspace && {
+      id: focusWorkspace.id,
+      name: focusWorkspace.name,
+      path: focusWorkspace.path,
+    },
+    topic: entry && {
+      id: entry.topic.id,
+      name: entry.topic.name,
+      branch: topicWorktree(entry.topic)?.branch,
+    },
+    tab:
+      entry && shownTabId
+        ? {
+            id: shownTabId,
+            kind: onNewTab ? "new" : shownTabEntry?.kind === "session" ? "agent" : (shownTabEntry?.kind ?? "new"),
+            title: shownTabEntry ? tabLabel(shownTabEntry) : "New tab",
+            status: session && sessionState(session, isOnline(entry.device)),
+          }
+        : undefined,
+  };
+  const focusContextNow = useRef(focusContext);
+  focusContextNow.current = focusContext;
+  const focusKey = JSON.stringify(focusContext);
+
+  // The config hears what's shown, the window's focus and the scheme once at the start and
+  // whenever they change, and all of them again after it's read again, since that clears what
+  // its handlers had put on top.
+  // The settings arrive after the first render, and with them what the config listens to.
+  const [configRuns, setConfigRuns] = useState(0);
+  useEffect(() => onConfigReload(() => setConfigRuns((runs) => runs + 1)), []);
+  const listening = settings?.events.join(" ") ?? "";
+  useEffect(() => {
+    runConfig(sendEvent("focus", focusContextNow.current));
+  }, [focusKey, configRuns, listening]);
+  useEffect(() => {
+    runConfig(sendEvent("window", { focused }));
+  }, [focused, configRuns, listening]);
+  useEffect(() => {
+    runConfig(sendEvent("scheme", { scheme: shownScheme() }));
+    return onSchemeChange((scheme) => runConfig(sendEvent("scheme", { scheme })));
+  }, [configRuns, listening]);
+
+  // Every agent's status as last seen, so the config hears each change once.
+  const seenStatus = useRef<Map<string, string> | null>(null);
+  useEffect(() => {
+    const before = seenStatus.current;
+    const now = new Map<string, string>();
+    for (const t of topics) {
+      const online = isOnline(t.device);
+      for (const s of t.topic.sessions) {
+        const status = sessionState(s, online);
+        now.set(s.id, status);
+        const previous = before?.get(s.id);
+        // The first look is where things stand, which isn't news.
+        if (!before || previous === undefined || previous === status || !handles("session")) continue;
+        const state = t.device.state;
+        if (!state) continue;
+        runConfig(
+          sendEvent("session", {
+            device: { id: state.machine.id, name: state.machine.name },
+            workspace: { id: t.workspace.id, name: t.workspace.name, path: t.workspace.path },
+            topic: { id: t.topic.id, name: t.topic.name, branch: topicWorktree(t.topic)?.branch },
+            session: { id: s.id, title: sessionLabel(s), status },
+            previous,
+          }),
+        );
+      }
+    }
+    seenStatus.current = now;
+  }, [devices]);
+
+  /** Opens the config in the editor the config names, or the system's. */
+  const showConfig = () => void openConfig().catch(reportFailure);
+
   // Registered on every render, so the handlers always see the current state.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       // A sheet or a dropdown owns the keyboard, and so does a screen's own sheet.
       if (sheet || overlayOpen()) return;
 
-      const moveInWorkspaces = (step: number) => () => {
-        if (entry) moveWorkspace(step);
-        else moveTopic(step);
-      };
-      const commands: [ActionId, () => void][] = [
-        ["global.prev_topic", () => moveTopic(-1)],
-        ["global.next_topic", () => moveTopic(1)],
-        ["global.prev_workspace", moveInWorkspaces(-1)],
-        ["global.next_workspace", moveInWorkspaces(1)],
-        ["global.settings", () => openAppSettings()],
-        ["global.toggle_sidebar", toggleSidebar],
-        ["global.new_tab", newTab],
-        ["global.next_request", nextRequest],
-        ["global.interrupt", interrupt],
-        ["global.close_tab", () => closeTab()],
-        ["global.prev_tab", () => moveTab(-1)],
-        ["global.next_tab", () => moveTab(1)],
-      ];
-      TAB_ACTIONS.forEach((id, index) => {
-        commands.push([
-          id,
-          () => {
-            const target = tabIds[index];
-            if (entry && target) selectTab(entry.topic.id, target);
-          },
-        ]);
-      });
-      if (commands.some(([id, run]) => act(event, id, run))) return;
+      // The config's own keys come first: binding a key the app has is asking for it.
+      for (let index = 0; index < bindCount(); index++) {
+        if (act(event, `bind.${index}`, () => runConfig(runBind(index, focusContextNow.current)))) return;
+      }
+      if (globalCommands().some(([id, run]) => act(event, id, run))) return;
 
       const active = document.activeElement;
       const row = pointedRow() ?? (inSidebar() ? (active as HTMLElement) : null);
@@ -1013,12 +1103,9 @@ export function App() {
       }
       if (rowTopic && act(event, "sidebar.toggle_unread", () => toggleUnread(rowTopic))) return;
       if (inPane(event)) {
-        // Settings decides for itself, because going back there depends on where you are in it.
         // A question backs out to the transcript first, on its own key.
         const inQuestion = event.target instanceof Element && event.target.closest(".question");
-        if (view?.kind !== "device_settings" && view?.kind !== "app_settings" && !inQuestion) {
-          act(event, "pane.back", focusSidebar);
-        }
+        if (!inQuestion) act(event, "pane.back", focusSidebar);
       }
     };
     // Capturing sees the key before a sheet closes on it, so closing can't also leave the pane.
@@ -1030,275 +1117,251 @@ export function App() {
     // There is no title bar, so the window moves by its empty space: the gaps around the
     // panel, the sidebar's top and the tab bar.
     <div className="app" data-tauri-drag-region>
-      {!settingsDevice && view?.kind !== "app_settings" && (
-        <Sidebar
-          devices={devices}
-          view={view}
-          onView={open}
-          onPreview={preview}
-          appMenu={asMenu(appActions())}
-          topicMenu={topicMenu}
-          workspaceMenu={workspaceMenu}
-          onSettings={openSettings}
-          onAppSettings={() => openAppSettings()}
-          onAddWorkspace={addWorkspaceOn}
-          onNewTopic={createTopicIn}
-        />
-      )}
-      {view?.kind === "app_settings" ? (
-        <AppSettings
-          section={view.section}
-          nav={settingsNav}
-          devices={devices}
-          nets={nets}
-          onCreateNet={
-            localState && !localState.net
-              ? () => void request(localState.machine.id, { command: "create_net" }).catch(reportFailure)
-              : undefined
-          }
-          onJoinNet={
-            localState?.net
-              ? undefined
-              : () => setSheet({ kind: "join_net", machineId: localState?.machine.id })
-          }
-          onAddDevice={(net) => {
-            const daemon = onlineIn(net);
-            return daemon && (() => void addDeviceTo(daemon).catch(reportFailure));
-          }}
-          onRemove={removeFromNet}
-          onOpenDevice={(device) => device.state && openSettings(device.state.machine.id)}
-        />
-      ) : settingsDevice && view?.kind === "device_settings" ? (
-        <DeviceSettings
-          // Each device's sections keep whatever was being typed in them.
-          key={view.machineId}
-          device={settingsDevice}
-          machineId={view.machineId}
-          section={view.section}
-          nav={settingsNav}
-        />
-      ) : (
-        <main className="main">
-          {view?.kind === "new_topic" ? (
-            <NewTopic
-              devices={devices}
-              machineId={view.machineId}
-              workspaceId={view.workspaceId}
-              atRoot={newTopicAtRoot}
-              onAtRoot={setNewTopicAtRoot}
-              onWorkspace={(machineId, workspaceId) =>
-                preview({ kind: "new_topic", machineId, workspaceId })
+      <Sidebar
+        devices={devices}
+        view={view}
+        onView={open}
+        onPreview={preview}
+        appMenu={asMenu(appActions())}
+        topicMenu={topicMenu}
+        workspaceMenu={workspaceMenu}
+        onConfig={showConfig}
+        configProblems={settings?.problems.length ?? 0}
+        onAddWorkspace={addWorkspaceOn}
+        onNewTopic={createTopicIn}
+      />
+      <main className="main">
+        <ConfigProblems problems={settings?.problems ?? []} onOpen={showConfig} />
+        {view?.kind === "new_topic" ? (
+          <NewTopic
+            devices={devices}
+            machineId={view.machineId}
+            workspaceId={view.workspaceId}
+            atRoot={newTopicAtRoot}
+            onAtRoot={setNewTopicAtRoot}
+            onWorkspace={(machineId, workspaceId) =>
+              preview({ kind: "new_topic", machineId, workspaceId })
+            }
+            onSettings={openDevicePage}
+            onCancel={() => {
+              const back = navigation.beforeNewTopic;
+              const gone =
+                back?.kind === "device"
+                  ? !devices.some((d) => d.state?.machine.id === back.machineId)
+                  : back?.kind === "workspace"
+                  ? !devices.some(
+                      (d) =>
+                        d.state?.machine.id === back.machineId &&
+                        d.state.workspaces.some((w) => w.id === back.workspaceId),
+                    )
+                  : back?.kind !== "topic" ||
+                    !topics.some(
+                      (t) => t.machineId === back.machineId && t.topic.id === back.topicId,
+                    );
+              // With no topic to go back to, the screen stays and keeps its draft.
+              if (gone) {
+                focusSidebar();
+                return;
               }
-              onSettings={openSettings}
-              onCancel={() => {
-                const back = navigation.beforeNewTopic;
-                const gone =
-                  back?.kind === "device"
-                    ? !devices.some((d) => d.state?.machine.id === back.machineId)
-                    : back?.kind === "workspace"
-                    ? !devices.some(
-                        (d) =>
-                          d.state?.machine.id === back.machineId &&
-                          d.state.workspaces.some((w) => w.id === back.workspaceId),
-                      )
-                    : back?.kind !== "topic" ||
-                      !topics.some(
-                        (t) => t.machineId === back.machineId && t.topic.id === back.topicId,
-                      );
-                // With no topic to go back to, the screen stays and keeps its draft.
-                if (gone) {
-                  focusSidebar();
-                  return;
-                }
-                setNewTopicAtRoot(true);
-                open(back);
-              }}
-              onStarted={onTopicStarted}
-              onImport={onTopicImport}
-              onStalled={onTopicStalled}
+              setNewTopicAtRoot(true);
+              open(back);
+            }}
+            onStarted={onTopicStarted}
+            onImport={onTopicImport}
+            onStalled={onTopicStalled}
+          />
+        ) : view?.kind === "workspace" && pageDevice && pageWorkspace ? (
+          <>
+            <DeviceNoticeLine device={pageDevice} onReconnect={reconnectNow} />
+            {error && <p className="error main-error">{error}</p>}
+            <WorkspacePage
+              key={`${view.machineId}/${view.workspaceId}`}
+              device={pageDevice}
+              workspace={pageWorkspace}
+              menuEnd={asMenu(
+                workspaceActions(view.machineId, view.workspaceId).map((group) =>
+                  group.filter((item) => item.id === "close-workspace"),
+                ),
+              ).filter((group) => group.length > 0)}
+              onOpenTopic={(topicId) => open({ kind: "topic", machineId: view.machineId, topicId })}
+              onNewTopic={() => createTopicIn(pageDevice, pageWorkspace)}
             />
-          ) : view?.kind === "workspace" && pageDevice && pageWorkspace ? (
-            <>
-              <DeviceNoticeLine device={pageDevice} onReconnect={reconnectNow} />
-              {error && <p className="error main-error">{error}</p>}
-              <WorkspacePage
-                key={`${view.machineId}/${view.workspaceId}`}
-                device={pageDevice}
-                workspace={pageWorkspace}
-                menuEnd={asMenu(
-                  workspaceActions(view.machineId, view.workspaceId).map((group) =>
-                    group.filter((item) => item.id === "close-workspace"),
-                  ),
-                ).filter((group) => group.length > 0)}
-                onOpenTopic={(topicId) => open({ kind: "topic", machineId: view.machineId, topicId })}
-                onNewTopic={() => createTopicIn(pageDevice, pageWorkspace)}
-              />
-            </>
-          ) : view?.kind === "clone" && pageDevice ? (
-            <>
-              <DeviceNoticeLine device={pageDevice} onReconnect={reconnectNow} />
-              {error && <p className="error main-error">{error}</p>}
-              <ClonePage
-                key={`${view.machineId}/${view.url}`}
-                device={pageDevice}
-                url={view.url}
-                onCloned={(workspaceId) =>
-                  open({ kind: "workspace", machineId: view.machineId, workspaceId })
+          </>
+        ) : view?.kind === "clone" && pageDevice ? (
+          <>
+            <DeviceNoticeLine device={pageDevice} onReconnect={reconnectNow} />
+            {error && <p className="error main-error">{error}</p>}
+            <ClonePage
+              key={`${view.machineId}/${view.url}`}
+              device={pageDevice}
+              url={view.url}
+              onCloned={(workspaceId) =>
+                open({ kind: "workspace", machineId: view.machineId, workspaceId })
+              }
+              onGone={() => open({ kind: "device", machineId: view.machineId })}
+            />
+          </>
+        ) : view?.kind === "device" && pageDevice ? (
+          <>
+            <DeviceNoticeLine device={pageDevice} onReconnect={reconnectNow} />
+            {error && <p className="error main-error">{error}</p>}
+            <DevicePage
+              key={view.machineId}
+              device={pageDevice}
+              workspaceMenu={(workspaceId) => workspaceMenu(view.machineId, workspaceId)}
+              onOpenWorkspace={(workspaceId) =>
+                open({ kind: "workspace", machineId: view.machineId, workspaceId })
+              }
+              onAddWorkspace={() => addWorkspaceOn(pageDevice)}
+              onConfirm={setSheet}
+              net={{
+                devices,
+                nets,
+                onCreateNet: createNet,
+                onJoinNet: joinNet,
+                onAddDevice: (net) => {
+                  const daemon = onlineIn(net);
+                  return daemon && (() => void addDeviceTo(daemon).catch(reportFailure));
+                },
+                onRemove: removeFromNet,
+                onOpenDevice: (device) => device.state && openDevicePage(device.state.machine.id),
+              }}
+            />
+          </>
+        ) : entry ? (
+          <>
+            <div className="tab-bar" data-tauri-drag-region>
+              <div className="tabs" role="tablist" data-tauri-drag-region>
+                {tabIds.map((id, index) => {
+                  const s = sessions.find((other) => other.id === id);
+                  const tab = tabs.find((other) => other.id === id);
+                  const label = tab ? tabLabel(tab) : "New tab";
+                  const shown = id === shownTabId;
+                  return (
+                    <div key={id} className={`tab ${shown ? "shown" : ""}`}>
+                      <button
+                        role="tab"
+                        aria-selected={shown}
+                        className="tab-open"
+                        title={index < 9 ? keysLabel(TAB_ACTIONS[index]) : undefined}
+                        onClick={() => selectTab(entry.topic.id, id)}
+                      >
+                        {s && <StatusIcon state={sessionState(s, isOnline(entry.device))} />}
+                        {tab?.kind === "terminal" && <Icon name="terminal" />}
+                        {tab?.kind === "diff" && <Icon name="diff" />}
+                        {tab?.kind === "task" && (
+                          <StatusIcon state={taskState(tab.task.status, isOnline(entry.device))} />
+                        )}
+                        <span className="tab-label">{label}</span>
+                      </button>
+                      {canCloseTab(id) && (
+                        <button
+                          className="tab-close"
+                          tabIndex={-1}
+                          // Its key closes the tab that's showing, so only that one names it.
+                          title={shown ? titled("Close", "global.close_tab") : "Close"}
+                          aria-label={`Close ${label}`}
+                          // It goes away with its tab, which would leave focus nowhere.
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() => closeTab(id)}
+                        >
+                          <Icon name="remove" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+                <button
+                  className="add"
+                  disabled={!isOnline(entry.device)}
+                  title={titled("New tab", "global.new_tab")}
+                  aria-label="New tab"
+                  onClick={newTab}
+                >
+                  <Icon name="add" />
+                </button>
+              </div>
+              <MenuButton
+                label="Topic actions"
+                className="icon-button"
+                groups={tabBarMenu(entry)}
+                title={
+                  isOnline(entry.device)
+                    ? `Actions for ${entry.topic.name}`
+                    : `${entry.device.state?.machine.name ?? entry.device.url} is offline`
                 }
-                onGone={() => open({ kind: "device", machineId: view.machineId })}
+              >
+                <Icon name="more" />
+              </MenuButton>
+            </div>
+            <DeviceNoticeLine device={entry.device} onReconnect={reconnectNow} />
+            {error && <p className="error main-error">{error}</p>}
+            {session ? (
+              <AgentPane
+                key={session.id}
+                machineId={entry.machineId}
+                session={session}
+                provider={entry.device.state?.providers?.find((p) => p.agent === session.agent)}
+                online={isOnline(entry.device)}
+                approvals={approvals}
+                questions={questions}
+                options={entry.device.state?.session_options?.[session.id] ?? NO_OPTIONS}
+                draft={entry.device.state?.drafts?.[session.id] ?? ""}
+                draftImages={entry.device.state?.draft_images?.[session.id] ?? NO_IMAGES}
+                commands={entry.device.state?.commands?.[session.id]}
+                worktree={topicWorktree(entry.topic)}
+                folder={topicWorktree(entry.topic)?.path ?? entry.workspace.path}
+                onInterrupt={isActive(session) ? interrupt : undefined}
+                onBranched={(id) => selectStartedTab(entry.topic.id, id)}
+                isNew={session.id === newAgent}
               />
-            </>
-          ) : view?.kind === "device" && pageDevice ? (
-            <>
-              <DeviceNoticeLine device={pageDevice} onReconnect={reconnectNow} />
-              {error && <p className="error main-error">{error}</p>}
-              <DevicePage
-                key={view.machineId}
-                device={pageDevice}
-                workspaceMenu={(workspaceId) => workspaceMenu(view.machineId, workspaceId)}
-                onOpenWorkspace={(workspaceId) =>
-                  open({ kind: "workspace", machineId: view.machineId, workspaceId })
-                }
-                onAddWorkspace={() => addWorkspaceOn(pageDevice)}
-                onSettings={() => openSettings(view.machineId)}
+            ) : shownTerminal ? (
+              <Suspense fallback={<div className="pane terminal" />}>
+                <TerminalPane
+                  key={shownTerminal.id}
+                  machineId={entry.machineId}
+                  terminal={shownTerminal}
+                  online={isOnline(entry.device)}
+                />
+              </Suspense>
+            ) : shownTask?.kind === "task" ? (
+              <TaskPane
+                key={shownTask.id}
+                machineId={entry.machineId}
+                sessionId={shownTask.sessionId}
+                task={shownTask.task}
+                from={taskOwner ? sessionLabel(taskOwner) : "its agent"}
+                online={isOnline(entry.device)}
+              />
+            ) : shownDiff ? (
+              <DiffPane
+                key={shownDiff.id}
+                machineId={entry.machineId}
+                topic={entry.topic}
+                diff={shownDiff}
+                online={isOnline(entry.device)}
                 onConfirm={setSheet}
               />
-            </>
-          ) : entry ? (
-            <>
-              <div className="tab-bar" data-tauri-drag-region>
-                <div className="tabs" role="tablist" data-tauri-drag-region>
-                  {tabIds.map((id, index) => {
-                    const s = sessions.find((other) => other.id === id);
-                    const tab = tabs.find((other) => other.id === id);
-                    const label = tab ? tabLabel(tab) : "New tab";
-                    const shown = id === shownTabId;
-                    return (
-                      <div key={id} className={`tab ${shown ? "shown" : ""}`}>
-                        <button
-                          role="tab"
-                          aria-selected={shown}
-                          className="tab-open"
-                          title={index < 9 ? keysLabel(TAB_ACTIONS[index]) : undefined}
-                          onClick={() => selectTab(entry.topic.id, id)}
-                        >
-                          {s && <StatusIcon state={sessionState(s, isOnline(entry.device))} />}
-                          {tab?.kind === "terminal" && <Icon name="terminal" />}
-                          {tab?.kind === "diff" && <Icon name="diff" />}
-                          {tab?.kind === "task" && (
-                            <StatusIcon state={taskState(tab.task.status, isOnline(entry.device))} />
-                          )}
-                          <span className="tab-label">{label}</span>
-                        </button>
-                        {canCloseTab(id) && (
-                          <button
-                            className="tab-close"
-                            tabIndex={-1}
-                            // Its key closes the tab that's showing, so only that one names it.
-                            title={shown ? titled("Close", "global.close_tab") : "Close"}
-                            aria-label={`Close ${label}`}
-                            // It goes away with its tab, which would leave focus nowhere.
-                            onMouseDown={(event) => event.preventDefault()}
-                            onClick={() => closeTab(id)}
-                          >
-                            <Icon name="remove" />
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })}
-                  <button
-                    className="add"
-                    disabled={!isOnline(entry.device)}
-                    title={titled("New tab", "global.new_tab")}
-                    aria-label="New tab"
-                    onClick={newTab}
-                  >
-                    <Icon name="add" />
-                  </button>
-                </div>
-                <MenuButton
-                  label="Topic actions"
-                  className="icon-button"
-                  groups={tabBarMenu(entry)}
-                  title={
-                    isOnline(entry.device)
-                      ? `Actions for ${entry.topic.name}`
-                      : `${entry.device.state?.machine.name ?? entry.device.url} is offline`
-                  }
-                >
-                  <Icon name="more" />
-                </MenuButton>
-              </div>
-              <DeviceNoticeLine device={entry.device} onReconnect={reconnectNow} />
-              {error && <p className="error main-error">{error}</p>}
-              {session ? (
-                <AgentPane
-                  key={session.id}
-                  machineId={entry.machineId}
-                  session={session}
-                  provider={entry.device.state?.providers?.find((p) => p.agent === session.agent)}
-                  online={isOnline(entry.device)}
-                  approvals={approvals}
-                  questions={questions}
-                  options={entry.device.state?.session_options?.[session.id] ?? NO_OPTIONS}
-                  draft={entry.device.state?.drafts?.[session.id] ?? ""}
-                  draftImages={entry.device.state?.draft_images?.[session.id] ?? NO_IMAGES}
-                  commands={entry.device.state?.commands?.[session.id]}
-                  worktree={topicWorktree(entry.topic)}
-                  folder={topicWorktree(entry.topic)?.path ?? entry.workspace.path}
-                  onInterrupt={isActive(session) ? interrupt : undefined}
-                  onBranched={(id) => selectStartedTab(entry.topic.id, id)}
-                  isNew={session.id === newAgent}
-                />
-              ) : shownTerminal ? (
-                <Suspense fallback={<div className="pane terminal" />}>
-                  <TerminalPane
-                    key={shownTerminal.id}
-                    machineId={entry.machineId}
-                    terminal={shownTerminal}
-                    online={isOnline(entry.device)}
-                  />
-                </Suspense>
-              ) : shownTask?.kind === "task" ? (
-                <TaskPane
-                  key={shownTask.id}
-                  machineId={entry.machineId}
-                  sessionId={shownTask.sessionId}
-                  task={shownTask.task}
-                  from={taskOwner ? sessionLabel(taskOwner) : "its agent"}
-                  online={isOnline(entry.device)}
-                />
-              ) : shownDiff ? (
-                <DiffPane
-                  key={shownDiff.id}
-                  machineId={entry.machineId}
-                  topic={entry.topic}
-                  diff={shownDiff}
-                  online={isOnline(entry.device)}
-                  onConfirm={setSheet}
-                />
-              ) : (
-                <NewTab
-                  key={entry.topic.id}
-                  entry={entry}
-                  online={isOnline(entry.device)}
-                  state={newTabStates[entry.topic.id] ?? NEW_TAB_STATE}
-                  onState={(state) => setNewTabState(entry.topic.id, state)}
-                  onChoose={chooseInNewTab}
-                  onImport={importConversation}
-                />
-              )}
-            </>
-          ) : (
-            <Welcome
-              devices={devices}
-              topics={topics}
-              onAddWorkspace={firstOnline && (() => addWorkspaceOn(firstOnline))}
-            />
-          )}
-        </main>
-      )}
+            ) : (
+              <NewTab
+                key={entry.topic.id}
+                entry={entry}
+                online={isOnline(entry.device)}
+                state={newTabStates[entry.topic.id] ?? NEW_TAB_STATE}
+                onState={(state) => setNewTabState(entry.topic.id, state)}
+                onChoose={chooseInNewTab}
+                onImport={importConversation}
+              />
+            )}
+          </>
+        ) : (
+          <Welcome
+            devices={devices}
+            topics={topics}
+            onAddWorkspace={firstOnline && (() => addWorkspaceOn(firstOnline))}
+          />
+        )}
+      </main>
       {sheet && (
         <Sheets
           sheet={sheet}

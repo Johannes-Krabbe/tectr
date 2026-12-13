@@ -9,7 +9,6 @@ import {
   request,
 } from "./engine";
 import { act } from "./keybinds";
-import { KeepAwakeFor } from "./KeepAwake";
 import { McpSettings } from "./McpServers";
 import {
   defaultEffort,
@@ -18,18 +17,10 @@ import {
   modelLabel,
   withKeepAwakeToggled,
 } from "./model";
-import { DEVICE_SECTIONS, sectionOf } from "./settingsNav";
 import { Icon } from "./ui/Icon";
 import { MenuButton } from "./ui/Menu";
 import { Choice, Picker } from "./ui/Picker";
-import {
-  SettingRow,
-  SettingsGroupBox,
-  SettingsLayout,
-  type SettingsNav,
-  SettingsPage,
-  Switch,
-} from "./ui/SettingsPage";
+import { SettingRow, SettingsGroupBox, Switch } from "./ui/Rows";
 
 /** A candidate, or a provider this daemon no longer knows how to run. */
 function rowsOf(candidates: ProviderCandidate[], providers: Provider[]): ProviderCandidate[] {
@@ -51,26 +42,26 @@ function describe(provider: Provider): string {
 const defaultModelOf = (provider: Provider): ProviderModel | undefined =>
   provider.models.find((m) => m.id === provider.default_model) ?? provider.models[0];
 
-/** The settings of one device. They live on its daemon, so every client sees the same ones.
- * Its sections are in the same list as the app's. */
-export function DeviceSettings({
-  device,
-  machineId,
-  section: shown,
-  nav,
-}: {
-  device: Device;
-  machineId: string;
-  section: string | undefined;
-  nav: SettingsNav;
-}) {
-  const section = sectionOf(DEVICE_SECTIONS, shown).id;
+const counted = (count: number, thing: string) =>
+  count === 0 ? `Sets no ${thing}s` : `Sets ${count} ${thing}${count === 1 ? "" : "s"}`;
+
+/** Whether the device's daemon.lua sets something, which then can't be changed here. */
+const setInConfig = (device: Device, what: string) =>
+  device.state?.config?.locked?.includes(what) ?? false;
+
+const SET_IN_CONFIG = "Set in this device's daemon.lua";
+
+/** The settings of one device, on its page. They live on its daemon, so every client sees
+ * the same ones. Only an online device has any to change. */
+export function DeviceSettings({ device }: { device: Device }) {
+  if (!device.state || !isOnline(device)) return null;
   return (
-    <SettingsLayout nav={nav} current={{ kind: "device_settings", machineId, section }}>
-      {section === "general" && <General device={device} />}
-      {section === "providers" && <Providers device={device} />}
-      {section === "mcp" && <McpSettings device={device} />}
-    </SettingsLayout>
+    <>
+      <DaemonConfigNote device={device} />
+      <General device={device} />
+      <Providers device={device} />
+      <McpSettings device={device} />
+    </>
   );
 }
 
@@ -82,9 +73,7 @@ function General({ device }: { device: Device }) {
   // What's typed in the name's box, once something is. Until then it shows the name.
   const [name, setName] = useState<string | null>(null);
 
-  if (!state) {
-    return <SettingsPage>{!online && <p className="settings-note">This device is offline</p>}</SettingsPage>;
-  }
+  if (!state) return null;
   const deviceId = state.machine.id;
 
   const saveName = () => {
@@ -108,14 +97,15 @@ function General({ device }: { device: Device }) {
   };
 
   return (
-    <SettingsPage error={error}>
-      {!online && <p className="settings-note">This device is offline</p>}
+    <>
+      {error && <p className="error settings-problem">{error}</p>}
       <SettingsGroupBox title="Device">
         <SettingRow label="Name">
           <input
             className="settings-input"
             value={name ?? state.machine.name}
-            disabled={!online}
+            disabled={!online || setInConfig(device, "name")}
+            title={setInConfig(device, "name") ? SET_IN_CONFIG : undefined}
             aria-label="Device name"
             placeholder="hostname"
             spellCheck={false}
@@ -144,21 +134,50 @@ function General({ device }: { device: Device }) {
           label="Keep awake while agents work"
           // Left turns it off and right on, the way its switch slides.
           onStep={(direction) => {
+            if (setInConfig(device, "keep_awake")) return;
             if ((direction > 0) !== keepsAwake(state)) toggleKeepAwake();
           }}
         >
           <Switch
             label="Keep awake while agents work"
             checked={keepsAwake(state)}
-            disabled={!online}
+            disabled={!online || setInConfig(device, "keep_awake")}
+            title={setInConfig(device, "keep_awake") ? SET_IN_CONFIG : undefined}
             onChange={toggleKeepAwake}
           />
         </SettingRow>
-        <SettingRow label="Keep awake for a while">
-          <KeepAwakeFor device={device} onError={setError} />
-        </SettingRow>
       </SettingsGroupBox>
-    </SettingsPage>
+    </>
+  );
+}
+
+/** Where the device's daemon.lua is, and what's wrong with it. That file is only ever edited
+ * on its own machine, so this is all that can be done about it from here. */
+function DaemonConfigNote({ device }: { device: Device }) {
+  const config = device.state?.config;
+  if (!config?.path) return null;
+  const problems = config.problems ?? [];
+  return (
+    <SettingsGroupBox title="daemon.lua">
+      <SettingRow
+        label="Config"
+        detail={config.path}
+        meta={
+          <span className={problems.length > 0 ? "meta alert" : "meta"}>
+            {problems.length === 0
+              ? counted(config.locked?.length ?? 0, "setting")
+              : problems.length === 1
+                ? "1 problem"
+                : `${problems.length} problems`}
+          </span>
+        }
+      />
+      {problems.map((problem) => (
+        <p key={problem} className="error settings-problem">
+          {problem}
+        </p>
+      ))}
+    </SettingsGroupBox>
   );
 }
 
@@ -246,6 +265,8 @@ function Providers({ device }: { device: Device }) {
     const ownEffort = ownModel ? defaultEffort(own, ownModel) : undefined;
     const doing = busy[target.agent];
     const usable = online && doing === undefined;
+    const modelSet = setInConfig(device, `agents.${own.agent}.model`);
+    const effortSet = setInConfig(device, `agents.${own.agent}.effort`);
     return (
       <SettingRow
         key={target.agent}
@@ -254,9 +275,13 @@ function Providers({ device }: { device: Device }) {
         onStep={(direction) => {
           const at = own.models.findIndex((m) => m.id === ownModel?.id);
           const next = own.models[at + direction];
-          if (usable && next) setDefaultModel(own, next.id);
+          if (usable && !modelSet && next) setDefaultModel(own, next.id);
         }}
-        meta={<span className="meta">{doing ?? describe(own)}</span>}
+        meta={
+          <span className="meta">
+            {doing ?? (modelSet || effortSet ? `${describe(own)}, defaults in daemon.lua` : describe(own))}
+          </span>
+        }
         error={errors[target.agent]}
         quiet={
           <MenuButton
@@ -278,7 +303,7 @@ function Providers({ device }: { device: Device }) {
           <ProviderPicker
             label={`Default model for ${own.name}`}
             value={ownModel.id}
-            disabled={!usable}
+            disabled={!usable || modelSet}
             trigger={modelLabel(own, ownModel)}
             choices={own.models.map((m) => ({ value: m.id, label: modelLabel(own, m) }))}
             onChange={(id) => setDefaultModel(own, id)}
@@ -288,7 +313,7 @@ function Providers({ device }: { device: Device }) {
           <ProviderPicker
             label={`Default effort for ${own.name}`}
             value={ownEffort.id}
-            disabled={!usable}
+            disabled={!usable || effortSet}
             trigger={ownEffort.name}
             choices={ownModel.efforts.map((e) => ({ value: e.id, label: e.name }))}
             onChange={(id) => setDefaultEffort(own, id)}
@@ -321,15 +346,17 @@ function Providers({ device }: { device: Device }) {
   };
 
   return (
-    <SettingsPage error={checkError}>
-      {!online && <p className="settings-note">This device is offline</p>}
-      {online && !candidates && !checkError && <p className="settings-note">Checking this device</p>}
-      {added.length > 0 && <SettingsGroupBox title="Added">{added.map(addedRow)}</SettingsGroupBox>}
+    <>
+      {checkError && <p className="error settings-problem">{checkError}</p>}
+      <SettingsGroupBox title="Agents">
+        {!candidates && !checkError && <p className="settings-note">Checking this device</p>}
+        {candidates && all.length === 0 && <p className="settings-note">No agents found on this device</p>}
+        {added.map(addedRow)}
+      </SettingsGroupBox>
       {available.length > 0 && (
-        <SettingsGroupBox title="Available">{available.map(availableRow)}</SettingsGroupBox>
+        <SettingsGroupBox title="Agents you can add">{available.map(availableRow)}</SettingsGroupBox>
       )}
-      {candidates && all.length === 0 && <p className="settings-note">No agents found on this device</p>}
-    </SettingsPage>
+    </>
   );
 }
 

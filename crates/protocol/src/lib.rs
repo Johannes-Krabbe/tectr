@@ -1050,6 +1050,33 @@ impl DeviceSettings {
     }
 }
 
+/// What a device's `daemon.lua` decides, as clients need to know it. The values themselves
+/// are in the rest of the state, where they apply.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DaemonConfig {
+    /// Where the file is on that device, for saying where to change what it sets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// What it sets, which commands refuse to change: `name`, `keep_awake`, and
+    /// `agents.<agent>.model` and `agents.<agent>.effort`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub locked: Vec<String>,
+    /// Written to be shown as is: what's wrong with the file, and what's done instead.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
+}
+
+impl DaemonConfig {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn locks(&self, what: &str) -> bool {
+        self.locked.iter().any(|locked| locked == what)
+    }
+}
+
 /// The longest [`Command::KeepAwakeFor`] takes. A week covers any trip, and anything longer
 /// is more likely a typo than a plan.
 pub const MAX_KEEP_AWAKE_SECS: u64 = 7 * 24 * 60 * 60;
@@ -1107,6 +1134,11 @@ pub struct DaemonState {
     /// Repositories being cloned into workspaces, and clones that failed, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clones: Vec<RepoClone>,
+    /// What this device's `daemon.lua` sets, which clients can't change, and what's wrong
+    /// with it.
+    /// Boxed, since it's usually empty and every snapshot carries it.
+    #[serde(default, skip_serializing_if = "DaemonConfig::is_empty")]
+    pub config: Box<DaemonConfig>,
 }
 
 impl DaemonState {
@@ -1228,6 +1260,9 @@ impl DaemonState {
             }
             StateChange::DeviceSettingsChanged { settings } => {
                 self.settings = settings.clone();
+            }
+            StateChange::DaemonConfigChanged { config } => {
+                *self.config = config.clone();
             }
             StateChange::AwakeUntilChanged { until_ms } => {
                 self.awake_until_ms = *until_ms;
@@ -1979,6 +2014,10 @@ pub enum StateChange {
     DeviceSettingsChanged {
         settings: DeviceSettings,
     },
+    /// The device's `daemon.lua` was read again.
+    DaemonConfigChanged {
+        config: DaemonConfig,
+    },
     AwakeUntilChanged {
         until_ms: Option<i64>,
     },
@@ -2635,6 +2674,7 @@ mod tests {
             net: None,
             join_requests: vec![],
             clones: vec![],
+            config: Box::default(),
         };
         let got: Vec<(String, Option<String>)> = state
             .workspace_mcp_servers(&workspace)
@@ -2672,6 +2712,7 @@ mod tests {
             net: None,
             join_requests: vec![],
             clones: vec![],
+            config: Box::default(),
         };
         let change = StateChange::WorkspaceAdded {
             workspace: Workspace {
@@ -2795,6 +2836,7 @@ mod tests {
             net: None,
             join_requests: vec![],
             clones: vec![],
+            config: Box::default(),
         };
         let usage = vec![AgentCommand {
             name: "usage".into(),

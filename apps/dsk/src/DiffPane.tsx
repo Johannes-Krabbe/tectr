@@ -626,8 +626,8 @@ export function DiffPane({
       "diff-commit": () => openCommit(false),
       "diff-amend": () => openCommit(true),
       "diff-fold-all": toggleAll,
-      "diff-files": () => void toggleDiffFiles().catch(saveFailed),
-      "diff-wrap": () => void toggleDiffWrap().catch(saveFailed),
+      "diff-files": toggleDiffFiles,
+      "diff-wrap": toggleDiffWrap,
     },
   );
   // The handler is added once, so it reaches the current state through a ref.

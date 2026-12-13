@@ -41,6 +41,7 @@ mod fork;
 use crate::git::actions::HunkAction;
 use diff::DiffAction;
 mod clones;
+mod config;
 mod import;
 mod mcp;
 mod membership;
@@ -238,6 +239,8 @@ pub struct Core {
     spread_again: AtomicBool,
     /// Listens for the net's members, see `crate::remote`.
     remote_task: Mutex<Option<JoinHandle<()>>>,
+    /// `daemon.lua`, once the daemon follows one. Its lock is never held with the core's.
+    config: Mutex<config::Runtime>,
     /// Wakes [`Core::expire_keep_awake`] when the keep-awake timer changes.
     awake_timer: tokio::sync::Notify,
     repos: clones::ListedRepos,
@@ -339,6 +342,7 @@ impl Core {
             spreading: AtomicBool::new(false),
             spread_again: AtomicBool::new(false),
             remote_task: Mutex::new(None),
+            config: Mutex::new(config::Runtime::default()),
             awake_timer: tokio::sync::Notify::new(),
             repos: tokio::sync::Mutex::new(None),
             gh_works: AtomicBool::new(false),
@@ -761,6 +765,9 @@ impl Core {
     fn rename_machine(&self, name: &str) -> Result<CommandOutput, CommandError> {
         let chosen = Some(name.trim()).filter(|name| !name.is_empty());
         let mut inner = self.lock();
+        if inner.state.config.locks("name") {
+            return Err(invalid("This device's daemon.lua sets its name"));
+        }
         inner.store.set_machine_name(chosen).map_err(internal)?;
         inner.emit(StateChange::MachineRenamed {
             name: chosen.unwrap_or(&self.hostname).to_owned(),
@@ -770,6 +777,13 @@ impl Core {
 
     fn set_device_settings(&self, settings: DeviceSettings) -> Result<CommandOutput, CommandError> {
         let mut inner = self.lock();
+        if inner.state.config.locks("keep_awake")
+            && settings.keep_awake != inner.state.settings.keep_awake
+        {
+            return Err(invalid(
+                "This device's daemon.lua sets whether it keeps awake while agents work",
+            ));
+        }
         inner
             .store
             .set_device_settings(&settings)
@@ -1369,6 +1383,16 @@ impl Core {
         else {
             return Err(not_found("provider", &agent));
         };
+        let config = &inner.state.config;
+        if (config.locks(&format!("agents.{agent}.model")) && model != provider.default_model)
+            || (config.locks(&format!("agents.{agent}.effort"))
+                && effort != provider.default_effort)
+        {
+            return Err(invalid(format!(
+                "This device's daemon.lua sets {}'s defaults",
+                provider.name
+            )));
+        }
         let chosen = model.as_deref().and_then(|id| provider.model(id));
         if model.is_some() && chosen.is_none() {
             return Err(invalid(format!("{agent} doesn't offer that model")));
@@ -2964,11 +2988,11 @@ fn internal(error: anyhow::Error) -> CommandError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use protocol::DiffScope;
 
-    fn options(hostname: &str, keep_awake: Option<KeepAwakeCommand>) -> CoreOptions {
+    pub(crate) fn options(hostname: &str, keep_awake: Option<KeepAwakeCommand>) -> CoreOptions {
         CoreOptions {
             hostname: hostname.to_owned(),
             agents: BTreeMap::new(),

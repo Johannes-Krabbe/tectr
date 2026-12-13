@@ -19,8 +19,7 @@ const empty = parseNavigation(null);
 const topic: View = { kind: "topic", machineId: "m", topicId: "t" };
 const other: View = { kind: "topic", machineId: "m", topicId: "t2" };
 const newTopic: View = { kind: "new_topic", machineId: "m", workspaceId: "w" };
-const device: View = { kind: "device_settings", machineId: "m" };
-const settings = (section: string): View => ({ kind: "app_settings", section });
+const clone: View = { kind: "clone", machineId: "m", url: "https://example.com/repo.git" };
 
 test("a new client opens on the empty state", () => {
   assert.equal(empty.view, null);
@@ -42,12 +41,9 @@ test("a remembered view missing newer fields gets their defaults", () => {
   assert.deepEqual(parseNavigation(stored), { ...empty, view: topic });
 });
 
-test("leaving settings goes back to what was open before them", () => {
-  let navigation: Navigation = goTo(empty, topic, "w");
-  navigation = goTo(navigation, settings("general"));
-  navigation = goTo(navigation, settings("keybinds"));
-  navigation = goTo(navigation, device);
-  assert.deepEqual(navigation.beforeSettings, topic);
+test("a remembered screen that's gone counts as nothing open", () => {
+  const stored = JSON.stringify({ view: { kind: "app_settings", section: "general" }, beforeNewTopic: topic });
+  assert.deepEqual(parseNavigation(stored), { ...empty, beforeNewTopic: topic });
 });
 
 test("leaving the new topic screen goes back to what was open before it", () => {
@@ -70,25 +66,11 @@ test("the new topic screen goes back to the device page it was opened from", () 
   assert.deepEqual(navigation.beforeNewTopic, page);
 });
 
-test("a trip to settings doesn't change where the new topic screen goes back to", () => {
-  let navigation: Navigation = goTo(empty, topic, "w");
-  navigation = goTo(navigation, newTopic);
-  navigation = goTo(navigation, settings("general"));
-  navigation = goTo(navigation, newTopic);
-  assert.deepEqual(navigation.beforeNewTopic, topic);
-});
-
 test("the new topic screen has nothing to go back to when no topic was open", () => {
-  let navigation: Navigation = goTo(empty, settings("general"));
-  navigation = goTo(navigation, newTopic);
+  let navigation: Navigation = goTo(empty, newTopic);
   assert.equal(navigation.beforeNewTopic, null);
-  navigation = goTo(goTo(empty, device), newTopic);
+  navigation = goTo(goTo(empty, clone), newTopic);
   assert.equal(navigation.beforeNewTopic, null);
-});
-
-test("settings reopens at the last section", () => {
-  const navigation = goTo(goTo(empty, settings("keybinds")), topic, "w");
-  assert.equal(navigation.settingsSection, "keybinds");
 });
 
 test("each workspace remembers its last topic", () => {

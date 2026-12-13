@@ -402,6 +402,14 @@ export interface PromptImage {
   height: number;
 }
 
+/** What a device's daemon.lua decides. The values themselves are in the rest of its state. */
+export interface DaemonConfig {
+  path?: string;
+  /** `name`, `keep_awake`, `agents.<agent>.model` and `agents.<agent>.effort`. */
+  locked?: string[];
+  problems?: string[];
+}
+
 export interface DaemonState {
   machine: { id: string; name: string };
   workspaces: Workspace[];
@@ -433,6 +441,8 @@ export interface DaemonState {
   join_requests?: JoinRequest[];
   /** Clones into new workspaces that are going or failed, oldest first. */
   clones?: RepoClone[];
+  /** What the device's daemon.lua sets, which can't be changed here, and what's wrong with it. */
+  config?: DaemonConfig;
 }
 
 export interface JoinRequest {

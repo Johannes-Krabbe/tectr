@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// This app's own settings, kept on the phone. Names match `dsk.toml` where the desktop has the same setting.
+/// This app's own settings, kept on the phone. Names match `dsk.lua` where the desktop has the same setting.
 enum SettingKey {
     static let mode = "appearance.mode"
     static let darkTheme = "appearance.dark_theme"

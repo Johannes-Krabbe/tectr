@@ -23,7 +23,7 @@ Mouse first, keyboard complete. The UI has to explain itself: if an action needs
 - **One key per action.** No aliases and no second key that does what another already does, globally or locally. Moving is the one exception: it takes the arrow and Vim's letter for it.
 - **No command palette, and no floating search lists.** Finding things is the UI's job: the sidebar lists topics, menus list actions. Choosing from a few is a submenu or a dropdown. A longer list lives where it belongs, inline: archived topics expand under a workspace's topics, closed workspaces under a device's workspaces, the MCP library under its servers, a diff's files filter in the file list, and importing is a page of its own in the new tab.
 - **Keys are taught where they apply.** Tooltips and menu items name an action's key when it has one. No key chips on rows or buttons, and no line of hints.
-- Keys that exist stay rebindable, and new behavior and appearance choices are settings: `~/.config/tectr/dsk.toml`, with defaults in `dsk.defaults.toml`. The Settings UI and the file stay equal, and changes apply on save.
+- Keys that exist stay rebindable, and new behavior and appearance choices are settings in the Lua configs: `~/.config/tectr/client.lua` for the desktop app and `daemon.lua` next to it for the daemon, described by the generated `client.d.lua` and `daemon.d.lua`. There's no settings screen: nothing tectr runs writes them, changes apply on save, and their problems show in the app. A device's own settings, agents and MCP servers are on its page, where what `daemon.lua` sets shows read-only.
 - Favor speed and density over hand-holding: no onboarding or explanatory filler. Intuitive means obvious, not chatty.
 
 ## Product model
@@ -39,7 +39,8 @@ Device -> workspace -> topic -> tabs. A workspace lives on one device. The daemo
 | `crates/engine` | Client logic shared by the apps |
 | `crates/net` | Nets: signed member lists, join codes, mutual TLS between members |
 | `crates/cli` | Command-line client |
-| `crates/settings` | Desktop settings |
+| `crates/lua` | Runs the Lua configs in a sandbox with limits |
+| `crates/settings` | Desktop config: `client.lua`, defaults, themes |
 | `crates/highlight` | Syntax highlighting |
 | `crates/fake-agent` | Scripted ACP agent for tests |
 | `crates/ffi` | The engine for the iOS app, through UniFFI |

@@ -1,15 +1,13 @@
 /** A screen of the app. */
 export type View =
   | { kind: "topic"; machineId: string; topicId: string }
-  /** A device's page: its workspaces, the closed ones, and keeping it awake. */
+  /** A device's page: its workspaces, the closed ones, and its settings, agents, MCP servers and net. */
   | { kind: "device"; machineId: string }
   /** A workspace's page: its topics and its MCP servers. */
   | { kind: "workspace"; machineId: string; workspaceId: string }
   /** A workspace being cloned, by the address it's cloned from, until it's a workspace. */
   | { kind: "clone"; machineId: string; url: string }
-  | { kind: "new_topic"; machineId: string; workspaceId: string }
-  | { kind: "device_settings"; machineId: string; section?: string }
-  | { kind: "app_settings"; section: string };
+  | { kind: "new_topic"; machineId: string; workspaceId: string };
 
 /** What this client is looking at. The daemon owns what exists, and each client chooses what to
  * look at, so moving around on one doesn't move the others. It's the one thing a client
@@ -19,10 +17,6 @@ export interface Navigation {
   /** The topic, workspace or device cancelling the new topic screen goes back to. Without one, it
    * goes to the sidebar. */
   beforeNewTopic: View | null;
-  /** Where closing goes from settings. */
-  beforeSettings: View | null;
-  /** The section settings opens at. */
-  settingsSection: string;
   /** Where moving between workspaces comes back to in each one. Topic ID by workspace ID. */
   lastTopics: Record<string, string>;
   /** Which tab each topic shows. Session ID, or `NEW_TAB`, by topic ID. */
@@ -38,8 +32,6 @@ export const NEW_TAB = "new";
 const NOTHING_YET: Navigation = {
   view: null,
   beforeNewTopic: null,
-  beforeSettings: null,
-  settingsSection: "general",
   lastTopics: {},
   tabs: {},
   newTabs: [],
@@ -47,13 +39,23 @@ const NOTHING_YET: Navigation = {
 
 const STORAGE_KEY = "tectr.navigation";
 
+const KINDS: View["kind"][] = ["topic", "device", "workspace", "clone", "new_topic"];
+
+/** A screen this version has, or null for one it no longer does. */
+const known = (view: View | null | undefined): View | null =>
+  view && KINDS.includes(view.kind) ? view : null;
+
 /** What was remembered, or a new client's empty state if that's missing or unreadable. */
 export function parseNavigation(stored: string | null): Navigation {
   try {
     const parsed: unknown = JSON.parse(stored ?? "null");
-    return parsed && typeof parsed === "object"
-      ? { ...NOTHING_YET, ...(parsed as Partial<Navigation>) }
-      : NOTHING_YET;
+    if (!parsed || typeof parsed !== "object") return NOTHING_YET;
+    const navigation = { ...NOTHING_YET, ...(parsed as Partial<Navigation>) };
+    return {
+      ...navigation,
+      view: known(navigation.view),
+      beforeNewTopic: known(navigation.beforeNewTopic),
+    };
   } catch {
     return NOTHING_YET;
   }
@@ -65,25 +67,19 @@ export function saveNavigation(navigation: Navigation) {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(navigation));
 }
 
-const isSettings = (view: View | null) =>
-  view?.kind === "device_settings" || view?.kind === "app_settings";
-
 /** Shows a view. `workspaceId` is the workspace it's in, if it's a topic. */
 export function goTo(navigation: Navigation, next: View | null, workspaceId?: string): Navigation {
   const from = navigation.view;
   return {
     ...navigation,
     view: next,
-    // Moving within these screens doesn't change where leaving them goes back to, and neither
-    // does a trip to settings and back.
+    // Moving within the new topic screen doesn't change where leaving it goes back to.
     beforeNewTopic:
-      next?.kind === "new_topic" && from?.kind !== "new_topic" && !isSettings(from)
+      next?.kind === "new_topic" && from?.kind !== "new_topic"
         ? from?.kind === "topic" || from?.kind === "workspace" || from?.kind === "device"
           ? from
           : null
         : navigation.beforeNewTopic,
-    beforeSettings: isSettings(next) && !isSettings(from) ? from : navigation.beforeSettings,
-    settingsSection: next?.kind === "app_settings" ? next.section : navigation.settingsSection,
     lastTopics:
       next?.kind === "topic" && workspaceId
         ? { ...navigation.lastTopics, [workspaceId]: next.topicId }
