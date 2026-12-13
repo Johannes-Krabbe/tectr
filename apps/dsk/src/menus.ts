@@ -61,11 +61,9 @@ export function workspaceItems(): ActionItem<WorkspaceItemId>[][] {
 export type AppItemId =
   | "next"
   | "mark-all-read"
-  | "join-net"
-  | "open-config"
-  | "reveal-config";
+  | "join-net";
 
-/** What's about every topic at once, and the app itself. Topic items are only there while they
+/** What's about every topic at once, on a right click in the sidebar's empty space. Topic items are only there while they
  * would do something, like a request waiting. Joining a net is here only when no device page
  * offers it, which is when there's no daemon on this machine. */
 export function appItems(now: {
@@ -80,11 +78,7 @@ export function appItems(now: {
   if (now.requests > 0) topics.push({ id: "next", label: "Next request", key: "global.next_request" });
   if (now.unread > 0) topics.push({ id: "mark-all-read", label: "Mark every topic read" });
   const nets: ActionItem<AppItemId>[] = now.canJoinNet ? [{ id: "join-net", label: "Join a net..." }] : [];
-  const config: ActionItem<AppItemId>[] = [
-    { id: "open-config", label: "Open config" },
-    { id: "reveal-config", label: "Show the config folder" },
-  ];
-  return [topics, nets, config];
+  return [topics, nets];
 }
 
 /** Gives every item what runs it. The record has to cover every ID, so an item can't be added

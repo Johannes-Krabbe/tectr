@@ -41,14 +41,11 @@ test("a workspace's menu keeps closing apart, on the key that archives a topic",
   assert.equal(groups[1][0].key, "sidebar.archive");
 });
 
-const config = ["open-config", "reveal-config"];
-
 test("the app's menu only offers topic actions that would do something", () => {
-  assert.deepEqual(ids(appItems({ requests: 0, unread: 0, canJoinNet: false })), [[], [], config]);
+  assert.deepEqual(ids(appItems({ requests: 0, unread: 0, canJoinNet: false })), [[], []]);
   assert.deepEqual(ids(appItems({ requests: 2, unread: 1, canJoinNet: true })), [
     ["next", "mark-all-read"],
     ["join-net"],
-    config,
   ]);
 });
 
@@ -59,12 +56,10 @@ test("every item gets what runs it, and empty groups go", () => {
     next: run("next"),
     "mark-all-read": run("mark-all-read"),
     "join-net": run("join-net"),
-    "open-config": run("open-config"),
-    "reveal-config": run("reveal-config"),
   };
-  assert.deepEqual(ids(withRuns(appItems({ requests: 0, unread: 0, canJoinNet: false }), runs)), [config]);
+  assert.deepEqual(ids(withRuns(appItems({ requests: 0, unread: 0, canJoinNet: false }), runs)), []);
   const groups = withRuns(appItems({ requests: 0, unread: 3, canJoinNet: false }), runs);
-  assert.deepEqual(ids(groups), [["mark-all-read"], config]);
+  assert.deepEqual(ids(groups), [["mark-all-read"]]);
   for (const item of groups.flat()) item.run();
-  assert.deepEqual(ran, ["mark-all-read", ...config]);
+  assert.deepEqual(ran, ["mark-all-read"]);
 });

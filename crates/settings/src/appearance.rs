@@ -424,7 +424,7 @@ pub(crate) const FIELDS: &[Field] = &[
     Field {
         id: "appearance.layout.grain",
         label: "Background grain",
-        default: DefaultValue::Number(50.0),
+        default: DefaultValue::Number(60.0),
         kind: Kind::Number {
             min: 0.0,
             max: 100.0,

@@ -1,5 +1,5 @@
 //! Branching a tab: a new tab in the same topic with the history up to one of its answers,
-//! whose agent copies its own session up to there, so both can carry on separately. Redoing
+//! whose agent copies its own session up to there, so both can carry on separately. Editing
 //! a message is a branch from the answer before it that replaces the tab.
 
 use std::sync::Arc;
@@ -57,7 +57,6 @@ impl Core {
         self: &Arc<Self>,
         source_id: &SessionId,
         prompt_seq: u64,
-        edit: bool,
     ) -> Result<CommandOutput, CommandError> {
         let (topic_id, session, text, images) = {
             let mut inner = self.lock();
@@ -98,11 +97,7 @@ impl Core {
             (topic_id, session, text, images)
         };
         self.close_session(source_id, true)?;
-        if edit {
-            self.set_draft(session.id.clone(), text, images)?;
-        } else {
-            self.send_prompt(&session.id, text, images)?;
-        }
+        self.set_draft(session.id.clone(), text, images)?;
         Ok(CommandOutput::Session { topic_id, session })
     }
 

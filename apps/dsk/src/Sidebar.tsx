@@ -11,7 +11,7 @@ import {
   topicState,
 } from "./model";
 import { Icon } from "./ui/Icon";
-import { MenuButton, type MenuGroups, RightClickMenu } from "./ui/Menu";
+import { type MenuGroups, RightClickMenu } from "./ui/Menu";
 import { StatusIcon } from "./ui/StatusIcon";
 import { useNow } from "./ui/useNow";
 
@@ -20,16 +20,12 @@ interface Props {
   view: View | null;
   onView: (view: View | null) => void;
   onPreview: (view: View | null) => void;
-  /** What's about every topic at once and the config, behind the button next to Config. */
+  /** What's about every topic at once, on a right click in the sidebar's empty space. */
   appMenu: MenuGroups;
   /** What a right click on a topic offers. */
   topicMenu: (machineId: string, topicId: string) => MenuGroups;
   /** What a right click on a workspace offers. */
   workspaceMenu: (machineId: string, workspaceId: string) => MenuGroups;
-  /** Opens the config file. */
-  onConfig: () => void;
-  /** How many problems the config has, which its row shows. */
-  configProblems: number;
   onAddWorkspace: (device: Device) => void;
   onNewTopic: (device: Device, workspace: Workspace) => void;
 }
@@ -99,8 +95,6 @@ export function Sidebar({
   appMenu,
   topicMenu,
   workspaceMenu,
-  onConfig,
-  configProblems,
   onAddWorkspace,
   onNewTopic,
 }: Props) {
@@ -109,7 +103,8 @@ export function Sidebar({
     const { machine, topic } = target.closest<HTMLElement>(".row.topic")?.dataset ?? {};
     if (machine && topic) return topicMenu(machine, topic);
     const row = target.closest<HTMLElement>(".row.workspace")?.dataset ?? {};
-    return row.machine && row.workspace ? workspaceMenu(row.machine, row.workspace) : [];
+    if (row.machine && row.workspace) return workspaceMenu(row.machine, row.workspace);
+    return target.closest(".row") ? [] : appMenu;
   };
   return (
     <aside className="side" data-tauri-drag-region onKeyDown={(event) => onSidebarKey(event, onPreview)}>
@@ -256,19 +251,6 @@ export function Sidebar({
           );
         })}
       </RightClickMenu>
-      <div className="side-foot">
-        <button className="row" title="Open the config, client.lua" onClick={onConfig}>
-          <span className="name">Config</span>
-          {configProblems > 0 && (
-            <span className="meta alert">
-              {configProblems === 1 ? "1 problem" : `${configProblems} problems`}
-            </span>
-          )}
-        </button>
-        <MenuButton label="More actions" className="icon-button" groups={appMenu}>
-          <Icon name="more" />
-        </MenuButton>
-      </div>
     </aside>
   );
 }

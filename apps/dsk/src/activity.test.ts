@@ -126,7 +126,6 @@ test("every answer ends in a place to branch from, saying how it stopped if unus
       key: 3,
       note: undefined,
       branchable: true,
-      redo: { prompt: 1, back: "start" },
     },
     { kind: "prompt", key: 4, text: "two", images: [], back: "branchable" },
     {
@@ -134,12 +133,11 @@ test("every answer ends in a place to branch from, saying how it stopped if unus
       key: 5,
       note: "Interrupted",
       branchable: false,
-      redo: { prompt: 4, back: "branchable" },
     },
   ]);
 });
 
-test("a message goes back to the answer before it, and an answer redoes the message that started it", () => {
+test("a message goes back to the answer before it", () => {
   const items = foldTranscript(
     events(
       prompt("one"),
@@ -153,16 +151,10 @@ test("a message goes back to the answer before it, and an answer redoes the mess
   const backs = items.flatMap((item) => (item.kind === "prompt" ? [item.back] : []));
   // Steering an answer under way leaves no point just before it.
   assert.deepEqual(backs, ["start", "unbranchable", null]);
-  const redos = items.flatMap((item) => (item.kind === "answer_end" ? [item.redo] : []));
-  assert.deepEqual(redos, [
-    { prompt: 1, back: "start" },
-    { prompt: 3, back: "unbranchable" },
-    null,
-  ]);
 });
 
 test("branching needs the device, an agent that can copy sessions, and where the answer ends", () => {
-  const answer = { kind: "answer_end" as const, key: 3, branchable: true, redo: null };
+  const answer = { kind: "answer_end" as const, key: 3, branchable: true };
   const claude: Provider = {
     agent: "claude",
     name: "Claude Code",

@@ -4433,12 +4433,10 @@ async fn redo(
     engine: &Engine,
     session: &SessionRef,
     prompt_seq: u64,
-    edit: bool,
 ) -> Result<SessionRef, EngineError> {
     let command = Command::RedoPrompt {
         session_id: session.session_id.clone(),
         prompt_seq,
-        edit,
     };
     match engine.request(&session.machine_id, command).await? {
         CommandOutput::Session { session: new, .. } => Ok(SessionRef {
@@ -4460,7 +4458,7 @@ fn prompt_seqs(engine: &Engine, session: &SessionRef) -> Vec<u64> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn redoing_a_message_replaces_the_tab_and_sends_it_again() {
+async fn editing_a_message_replaces_the_tab_and_leaves_it_to_change() {
     let fixture = Fixture::new();
     let daemon = fixture.daemon("d").await;
     let engine = connect(&daemon).await;
@@ -4476,40 +4474,35 @@ async fn redoing_a_message_replaces_the_tab_and_sends_it_again() {
     let original = session_state(&engine, &source);
 
     let sent = prompt_seqs(&engine, &source);
-    let redone = redo(&engine, &source, sent[1], false).await.unwrap();
+    let edited = redo(&engine, &source, sent[1]).await.unwrap();
     let tabs: Vec<Session> = state_of(&engine).topic(&topic.id).unwrap().sessions.clone();
     assert_eq!(
         tabs.iter().map(|s| &s.id).collect::<Vec<_>>(),
-        [&redone.session_id]
+        [&edited.session_id]
     );
     assert_eq!(tabs[0].title, original.title);
     assert_eq!(tabs[0].opened_at_ms, original.opened_at_ms + 1);
-
-    engine.open_session(&redone);
-    wait_for_status(&engine, &redone, SessionStatus::Done).await;
-    assert_eq!(prompts(&engine, &redone), ["echo one", "echo two"]);
-    assert_eq!(agent_text(&engine, &redone).last().unwrap(), "two");
-    assert_gapless(&engine, &redone);
-    let report = agent_report(&engine, &redone).await;
-    let forked = format!("fake-session@{}", ends[0].1.as_deref().unwrap());
-    assert_eq!(word_after(&report, "forked="), forked);
-
-    // Editing leaves the message to change instead, in a tab that hasn't sent it.
-    let sent = prompt_seqs(&engine, &redone);
-    let edited = redo(&engine, &redone, sent[1], true).await.unwrap();
     assert_eq!(
         state_of(&engine).drafts.get(&edited.session_id).unwrap(),
         "echo two"
     );
+
     engine.open_session(&edited);
     wait_for_status(&engine, &edited, SessionStatus::Ready).await;
     assert_eq!(prompts(&engine, &edited), ["echo one"]);
-    assert!(state_of(&engine).session(&redone.session_id).is_none());
+    prompt(&engine, &edited, "echo three").await.unwrap();
+    wait_for_status(&engine, &edited, SessionStatus::Done).await;
+    assert_eq!(prompts(&engine, &edited), ["echo one", "echo three"]);
+    assert_eq!(agent_text(&engine, &edited).last().unwrap(), "three");
+    assert_gapless(&engine, &edited);
+    let report = agent_report(&engine, &edited).await;
+    let forked = format!("fake-session@{}", ends[0].1.as_deref().unwrap());
+    assert_eq!(word_after(&report, "forked="), forked);
     daemon.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn redoing_the_first_message_starts_over_even_without_branching() {
+async fn editing_the_first_message_starts_over_even_without_branching() {
     let fixture = Fixture::new();
     let mut config = fixture.config("d", 0);
     config.agents.insert(
@@ -4544,7 +4537,7 @@ async fn redoing_the_first_message_starts_over_even_without_branching() {
         wait_for_status(&engine, &plain, SessionStatus::Done).await;
     }
     let sent = prompt_seqs(&engine, &plain);
-    match redo(&engine, &plain, sent[1], false).await {
+    match redo(&engine, &plain, sent[1]).await {
         Err(EngineError::Command(e)) => {
             assert!(e.message.contains("can't branch"), "{}", e.message)
         }
@@ -4552,18 +4545,23 @@ async fn redoing_the_first_message_starts_over_even_without_branching() {
     }
     assert!(state_of(&engine).session(&plain.session_id).is_some());
 
-    let redone = redo(&engine, &plain, sent[0], false).await.unwrap();
-    assert_eq!(session_state(&engine, &redone).agent, "plain");
-    engine.open_session(&redone);
-    wait_for_status(&engine, &redone, SessionStatus::Done).await;
-    assert_eq!(prompts(&engine, &redone), ["echo one"]);
-    assert_eq!(agent_text(&engine, &redone), ["one"]);
+    let edited = redo(&engine, &plain, sent[0]).await.unwrap();
+    assert_eq!(session_state(&engine, &edited).agent, "plain");
+    assert_eq!(
+        state_of(&engine).drafts.get(&edited.session_id).unwrap(),
+        "echo one"
+    );
+    engine.open_session(&edited);
+    prompt(&engine, &edited, "echo again").await.unwrap();
+    wait_for_status(&engine, &edited, SessionStatus::Done).await;
+    assert_eq!(prompts(&engine, &edited), ["echo again"]);
+    assert_eq!(agent_text(&engine, &edited), ["again"]);
     assert!(state_of(&engine).session(&plain.session_id).is_none());
     daemon.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_message_that_steered_an_answer_cant_be_redone() {
+async fn a_message_that_steered_an_answer_cant_be_edited() {
     let fixture = Fixture::new();
     let daemon = fixture.daemon("d").await;
     let engine = connect(&daemon).await;
@@ -4578,7 +4576,7 @@ async fn a_message_that_steered_an_answer_cant_be_redone() {
     wait_for_status(&engine, &session, SessionStatus::Done).await;
 
     let sent = prompt_seqs(&engine, &session);
-    match redo(&engine, &session, sent[1], false).await {
+    match redo(&engine, &session, sent[1]).await {
         Err(EngineError::Command(e)) => {
             assert!(
                 e.message.contains("while the agent was answering"),
@@ -4589,7 +4587,7 @@ async fn a_message_that_steered_an_answer_cant_be_redone() {
         other => panic!("unexpected result {other:?}"),
     }
     let ends = answer_ends(&engine, &session);
-    match redo(&engine, &session, ends[0].0, false).await {
+    match redo(&engine, &session, ends[0].0).await {
         Err(EngineError::Command(e)) => {
             assert!(
                 e.message.contains("isn't one of your messages"),

@@ -736,7 +736,7 @@ export type Command =
   | { command: "fork_session"; session_id: string; after_seq?: number }
   /** Replaces the tab, going back to just before the message at `prompt_seq`. Answered with
    * `session`. */
-  | { command: "redo_prompt"; session_id: string; prompt_seq: number; edit?: boolean }
+  | { command: "redo_prompt"; session_id: string; prompt_seq: number }
   | { command: "create_net" }
   /** Answered with `join_code`. */
   | { command: "start_adding_device" }

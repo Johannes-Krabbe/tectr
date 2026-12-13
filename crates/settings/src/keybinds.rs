@@ -208,6 +208,11 @@ pub const ACTIONS: &[Action] = &[
     once("global.tab_7", "Go to tab 7", &["mod+7"]),
     once("global.tab_8", "Go to tab 8", &["mod+8"]),
     once("global.tab_9", "Go to tab 9", &["mod+9"]),
+    once(
+        "global.copy",
+        "Copy from the pane with the keyboard, moving and selecting as in Vim",
+        &["mod+shift+c"],
+    ),
     held("global.prev_tab", "Previous tab", &["mod+["]),
     held("global.next_tab", "Next tab", &["mod+]"]),
     held("global.prev_topic", "Previous topic", &["alt+k", "alt+up"]),

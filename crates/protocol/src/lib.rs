@@ -713,8 +713,8 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after_seq: Option<u64>,
     },
-    /// Replace a tab with one that goes back to just before one of your messages, then sends
-    /// it again, or with `edit` leaves it in the message box. Answered with
+    /// Replace a tab with one that goes back to just before one of your messages, with that
+    /// message left in the message box to edit. Answered with
     /// [`CommandOutput::Session`]. The new tab is a branch from the answer before the message,
     /// so it needs `can_fork`, unless the message was the first. A message sent while the
     /// agent was already answering can't be redone, because there's no point just before it.
@@ -723,8 +723,6 @@ pub enum Command {
         session_id: SessionId,
         /// The `seq` of the message's [`SessionEventKind::UserPrompt`].
         prompt_seq: u64,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        edit: bool,
     },
     /// Start a net with this device as its first member. Needs Tailscale, with MagicDNS on,
     /// and a daemon that isn't in a net yet.

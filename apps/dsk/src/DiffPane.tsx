@@ -10,6 +10,8 @@ import {
   useState,
 } from "react";
 import { motionAllowed } from "./appearance";
+import { CopyBar } from "./CopyBar";
+import { offerCopy, startCopy } from "./copyMode";
 import {
   currentIndex,
   type DiffRow,
@@ -58,6 +60,7 @@ import {
 } from "./keybinds";
 import { inPane } from "./keys";
 import type { SyntaxSpan } from "./markdown";
+import { domSurface } from "./domCopy";
 import { diffItems, type Runnable, withRuns } from "./menus";
 import { topicWorktree } from "./model";
 import { newScroller } from "./motion";
@@ -665,6 +668,13 @@ export function DiffPane({
   );
   const onDiscardFile = useCallback((index: number) => actions.current.discardFile(index), []);
 
+  const copyDiff = () => {
+    if (!body.current) return;
+    scroller.stop();
+    startCopy(domSurface(body.current));
+  };
+  useEffect(() => offerCopy(copyDiff), []);
+
   useEffect(() => {
     const now = () => actions.current;
     const scrollTo = (top: (el: HTMLElement) => number) => () => {
@@ -1007,6 +1017,7 @@ export function DiffPane({
               ));
             })()}
           </div>
+          <CopyBar root={body} />
         </div>
       )}
     </div>

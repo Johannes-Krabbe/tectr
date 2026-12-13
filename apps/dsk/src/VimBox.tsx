@@ -50,6 +50,13 @@ function yank(next: Register) {
   invoke("write_clipboard", { text: next.text }).catch(() => {});
 }
 
+/** Copy mode copied this, so p in a box puts it, and lines go in as lines. The clipboard got
+ * `clipboard`, which reading it back mustn't take for something copied elsewhere. */
+export function shareCopy(next: Register, clipboard: string) {
+  register = next;
+  written = clipboard;
+}
+
 /** Takes in what was copied since, here or in another app. Reading takes a moment and p
  * can't wait for it, so this runs whenever the clipboard may have changed: coming back to
  * the window, copying, and going to a box. */
@@ -84,11 +91,13 @@ const NAMED: Record<string, string> = {
   End: "<End>",
 };
 
-const MODIFIERS = new Set(["Shift", "Control", "Alt", "Meta", "CapsLock", "Fn", "Dead", "Unidentified"]);
+export const MODIFIERS = new Set(["Shift", "Control", "Alt", "Meta", "CapsLock", "Fn", "Dead", "Unidentified"]);
 
 /** A press in vim's terms, or null for what vim leaves to the box in every mode: Cmd keys,
  * and Enter and Tab, which go on sending, adding lines and moving on. */
-function keyName(event: KeyboardEvent): string | null {
+export function keyName(
+  event: Pick<globalThis.KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "altKey">,
+): string | null {
   const { key } = event;
   if (event.metaKey || key === "Enter" || key === "Tab") return null;
   if (event.ctrlKey) return key.length === 1 ? `<C-${key.toLowerCase()}>` : null;

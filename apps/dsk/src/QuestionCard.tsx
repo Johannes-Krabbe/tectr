@@ -72,6 +72,7 @@ export function QuestionCard({
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const boxes = useRef(new Map<string, HTMLTextAreaElement>());
+  const list = useRef<HTMLDivElement>(null);
   const onNote = !isUrl && index === pages.length;
   const page = onNote || isUrl ? undefined : pages[index];
   const main = page?.main ?? null;
@@ -98,6 +99,18 @@ export function QuestionCard({
   useEffect(() => {
     if (takeFocus && document.activeElement === document.body) focusRef.current?.focus();
   }, [question.id, focusRef, takeFocus]);
+
+  // Long descriptions can make the list taller than its cap, and the keys move past what shows.
+  // By hand rather than scrollIntoView, which would scroll the dock and the pane too.
+  useEffect(() => {
+    const box = list.current;
+    const shown = box?.children[at];
+    if (!box || !(shown instanceof HTMLElement)) return;
+    const top = shown.offsetTop;
+    if (top < box.scrollTop) box.scrollTop = top;
+    else if (top + shown.offsetHeight > box.scrollTop + box.clientHeight)
+      box.scrollTop = top + shown.offsetHeight - box.clientHeight;
+  }, [at, index]);
 
   /** Moves to a row, out of a box if typing in one. A box moved onto is only highlighted. */
   const moveTo = (next: number) => {
@@ -309,7 +322,11 @@ export function QuestionCard({
         />
       )}
       {rows.length > 0 && (
-        <div className="question-options" role={multiple ? "group" : "radiogroup"}>
+        <div
+          className="question-options"
+          ref={list}
+          role={multiple ? "group" : "radiogroup"}
+        >
           {rows.map((target, number) => {
             const shownNumber =
               number < OPTION_ACTIONS.length ? keysLabel(OPTION_ACTIONS[number]) : undefined;
@@ -325,7 +342,7 @@ export function QuestionCard({
                     type="button"
                     // The list is one stop, reached through the question itself.
                     tabIndex={-1}
-                    className="question-option"
+                    className="question-option question-choice"
                     data-highlighted={number === at ? "" : undefined}
                     role={multiple ? "checkbox" : "radio"}
                     aria-checked={on}

@@ -25,6 +25,7 @@ import {
 } from "./engine";
 import { onSchemeChange, shownScheme } from "./appearance";
 import { ConfigProblems } from "./ConfigProblems";
+import { startCopyFromMenu, startShownCopy } from "./copyMode";
 import {
   act,
   type ActionId,
@@ -34,7 +35,6 @@ import {
   keysLabel,
   onConfigReload,
   openConfig,
-  revealConfig,
   runBind,
   sendEvent,
   showsSteps,
@@ -93,7 +93,7 @@ import { isLoopback } from "./pathInput";
 import { Sheets, type SheetRequest } from "./Sheets";
 import { Sidebar } from "./Sidebar";
 import { Icon } from "./ui/Icon";
-import { MenuButton, type MenuGroups } from "./ui/Menu";
+import { MenuButton, type MenuGroups, type MenuItem } from "./ui/Menu";
 import { Toasts } from "./ui/Toasts";
 import { StatusIcon } from "./ui/StatusIcon";
 import { WorkspacePage } from "./WorkspacePage";
@@ -904,8 +904,6 @@ export function App() {
         next: nextRequest,
         "mark-all-read": markAllRead,
         "join-net": () => joinNet?.(),
-        "open-config": showConfig,
-        "reveal-config": () => void revealConfig().catch(reportFailure),
       },
     );
 
@@ -914,17 +912,28 @@ export function App() {
       group.map(({ id, label, key, items, run }) => ({ id, label, keys: key && keysLabel(key), items, run })),
     );
 
-  /** The tab bar's menu: what the topic offers, then how an agent's tab shows its work, which is
-   * a setting and so works while the device is away. */
+  /** The tab bar's menu: what the topic offers, then what the shown tab offers: copying with the
+   * keyboard, and how an agent's tab shows its work, which is a setting and so works while the
+   * device is away. */
   const tabBarMenu = (target: TopicEntry): MenuGroups => {
     const groups = asMenu(topicActions(target));
-    if (!session) return groups;
-    const steps = {
-      id: "toggle-steps",
-      label: showsSteps() ? "Fold tool calls" : "Show tool calls",
-      run: toggleSteps,
-    };
-    return [...groups, [steps]];
+    const tab: MenuItem[] = [];
+    if (session || shownTask || shownTerminal || shownDiff) {
+      tab.push({
+        id: "copy-mode",
+        label: "Copy with the keyboard",
+        keys: keysLabel("global.copy"),
+        run: startCopyFromMenu,
+      });
+    }
+    if (session) {
+      tab.push({
+        id: "toggle-steps",
+        label: showsSteps() ? "Fold tool calls" : "Show tool calls",
+        run: toggleSteps,
+      });
+    }
+    return tab.length > 0 ? [...groups, tab] : groups;
   };
 
   /** A topic's menu, for a right click on its row. */
@@ -953,6 +962,7 @@ export function App() {
       ["global.next_request", nextRequest],
       ["global.interrupt", interrupt],
       ["global.close_tab", () => closeTab()],
+      ["global.copy", startShownCopy],
       ["global.prev_tab", () => moveTab(-1)],
       ["global.next_tab", () => moveTab(1)],
     ];
@@ -1125,8 +1135,6 @@ export function App() {
         appMenu={asMenu(appActions())}
         topicMenu={topicMenu}
         workspaceMenu={workspaceMenu}
-        onConfig={showConfig}
-        configProblems={settings?.problems.length ?? 0}
         onAddWorkspace={addWorkspaceOn}
         onNewTopic={createTopicIn}
       />

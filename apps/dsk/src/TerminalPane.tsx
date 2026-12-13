@@ -7,8 +7,12 @@ import { type ITheme, Terminal as XTerm } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { useEffect, useRef } from "react";
 import { shownValue } from "./appearance";
+import { CopyBar } from "./CopyBar";
+import { NEAR_EDGE_PX, SHOWN_AFTER_MS } from "./scrollbars";
+import { offerCopy, startCopy } from "./copyMode";
 import type { Terminal, TerminalColors } from "./engine";
 import { useSettings } from "./keybinds";
+import { terminalSurface } from "./terminalCopy";
 import { binaryBytes, opaque, OUTPUT, readRecords, readReset, RESET } from "./terminalFrames";
 
 const ANSI = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"];
@@ -26,9 +30,6 @@ function themeColors(): ITheme {
     cursorAccent: color("surface-panel"),
     selectionBackground: color("accent-tint"),
     selectionInactiveBackground: color("accent-tint"),
-    scrollbarSliderBackground: color("line-subtle"),
-    scrollbarSliderHoverBackground: color("line-strong"),
-    scrollbarSliderActiveBackground: color("line-strong"),
   };
   const palette: Record<string, string> = {};
   for (const name of ANSI) {
@@ -243,6 +244,21 @@ export function TerminalPane({
       });
       observer.observe(element);
 
+      // xterm.js shows its scroll bar whenever the pointer is over the terminal. Like the app's
+      // own (scrollbars.ts), it shows only while the terminal scrolls or the pointer is at its
+      // edge, which CSS goes by.
+      let hideBar: ReturnType<typeof setTimeout> | undefined;
+      const showBar = () => {
+        element.dataset.scrollbar = "shown";
+        clearTimeout(hideBar);
+        hideBar = setTimeout(() => delete element.dataset.scrollbar, SHOWN_AFTER_MS);
+      };
+      const scrolled = term.onScroll(showBar);
+      const nearEdge = (event: PointerEvent) => {
+        if (element.getBoundingClientRect().right - event.clientX <= NEAR_EDGE_PX) showBar();
+      };
+      element.addEventListener("pointermove", nearEdge);
+
       // The appearance settings repaint by setting variables on the page.
       const repaint = new MutationObserver(() => {
         term.options.theme = themeColors();
@@ -255,6 +271,9 @@ export function TerminalPane({
       cleanup = () => {
         live.current = null;
         observer.disconnect();
+        scrolled.dispose();
+        element.removeEventListener("pointermove", nearEdge);
+        clearTimeout(hideBar);
         repaint.disconnect();
         cancelAnimationFrame(resizing);
         typed.dispose();
@@ -269,6 +288,16 @@ export function TerminalPane({
       cleanup();
     };
   }, [machineId, terminal.id]);
+
+  useEffect(
+    () =>
+      offerCopy(() => {
+        const el = host.current;
+        const current = live.current;
+        if (el && current) startCopy(terminalSurface(current.term, el));
+      }),
+    [],
+  );
 
   // Settings that change while it's open apply in place.
   const settings = useRef(options());
@@ -295,6 +324,7 @@ export function TerminalPane({
           if (event.target === host.current) live.current?.term.focus();
         }}
       />
+      <CopyBar root={host} />
     </div>
   );
 }

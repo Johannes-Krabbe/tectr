@@ -903,6 +903,22 @@ export function vimKey(state: VimState, key: string, input: VimInput, options: V
   return visual ? runVisual(command, state, input) : runNormal(command, state, input);
 }
 
+/** Runs a key over text that can't be changed, like what copy mode moves through: it moves,
+ * selects and yanks, and anything that would edit, undo or start typing does nothing. */
+export function readOnlyKey(state: VimState, key: string, text: string, cursor: number, now: number): VimResult {
+  const result = vimKey(
+    state,
+    key,
+    { text, cursor, register: { text: "", linewise: false } },
+    { escape: "", timeoutMs: 0 },
+    now,
+  );
+  if (result.edit || result.history || result.state.mode === "insert") {
+    return { state: { ...state, pending: [] }, handled: true, cursor };
+  }
+  return result;
+}
+
 /** What the text box shows as selected: a block on the character in normal mode, the
  * selection in visual mode, and a plain caret in insert mode. */
 export function selectionOf(state: VimState, text: string, cursor: number) {

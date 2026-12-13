@@ -63,6 +63,7 @@ export type ActionId =
   | "global.tab_7"
   | "global.tab_8"
   | "global.tab_9"
+  | "global.copy"
   | "global.prev_tab"
   | "global.next_tab"
   | "global.prev_topic"
@@ -275,9 +276,6 @@ export const bindCount = () => current?.binds.length ?? 0;
 
 /** Rejects with a message written to be shown as is. */
 export const openConfig = () => invoke<void>("open_config");
-
-/** Rejects with a message written to be shown as is. */
-export const revealConfig = () => invoke<void>("reveal_config");
 
 /** The settings, kept current. Null only until the first read comes back. */
 export function useSettings(): Settings | null {

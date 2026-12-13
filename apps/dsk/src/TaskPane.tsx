@@ -3,6 +3,9 @@
 // seconds while it runs and kept at its end unless you scroll up. Closing the tab stops it.
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { CopyBar } from "./CopyBar";
+import { offerCopy, startCopy } from "./copyMode";
+import { domSurface } from "./domCopy";
 import { type BackgroundTask, errorText, request } from "./engine";
 import { act, type ActionId } from "./keybinds";
 import { inPane } from "./keys";
@@ -65,6 +68,14 @@ export function TaskPane({
     if (el && following.current) el.scrollTop = el.scrollHeight;
   }, [output]);
 
+  // Copy mode reads the output where it is, so what's added mustn't scroll it away meanwhile.
+  const copyOutput = () => {
+    if (!body.current) return;
+    following.current = false;
+    startCopy(domSurface(body.current));
+  };
+  useEffect(() => offerCopy(copyOutput), []);
+
   // The pane's scrolling keys, as in a transcript.
   useEffect(() => {
     const scrollTo = (top: (el: HTMLElement) => number) => () => {
@@ -125,12 +136,14 @@ export function TaskPane({
           aria-label={`Output of ${taskName(task)}`}
           onScroll={(event) => {
             const el = event.currentTarget;
+            if (el.dataset.copy) return;
             following.current = el.scrollHeight - el.scrollTop - el.clientHeight < FOLLOW_WITHIN;
           }}
         >
           {text}
         </pre>
       )}
+      <CopyBar root={body} />
     </div>
   );
 }

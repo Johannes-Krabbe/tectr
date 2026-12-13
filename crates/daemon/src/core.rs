@@ -626,8 +626,7 @@ impl Core {
             Command::RedoPrompt {
                 session_id,
                 prompt_seq,
-                edit,
-            } => self.redo_prompt(&session_id, prompt_seq, edit),
+            } => self.redo_prompt(&session_id, prompt_seq),
             Command::CreateNet => self.create_net().await,
             Command::StartAddingDevice => self.start_adding_device(),
             Command::ConfirmDevice { digits } => self.confirm_device(&digits, None),

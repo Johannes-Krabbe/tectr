@@ -6,9 +6,9 @@
 import { scrollThumb } from "./scrollGeometry";
 
 /** How long a bar stays after the last movement, about what macOS does. */
-const SHOWN_AFTER_MS = 1000;
+export const SHOWN_AFTER_MS = 1000;
 /** How close to a scrolling area's edge the pointer has to be to bring its bar up. */
-const NEAR_EDGE_PX = 14;
+export const NEAR_EDGE_PX = 14;
 
 type Axis = "y" | "x";
 const AXES: Axis[] = ["y", "x"];

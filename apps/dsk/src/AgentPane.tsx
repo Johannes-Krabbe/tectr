@@ -1,6 +1,10 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ActivityItem, AgentMessage, LiveLine, type StepContext, SubagentsBack } from "./Activity";
+import { rememberCaret, restoreCaret } from "./carets";
 import { useCommandSuggestions } from "./CommandList";
+import { CopyBar } from "./CopyBar";
+import { offerCopy, startCopy } from "./copyMode";
+import { domSurface } from "./domCopy";
 import { useFileSuggestions } from "./FileList";
 import { ImageComposer, ImageViewer, type OpenImages, PromptBubble, useImageField } from "./ImageField";
 import { highestNumber } from "./imageTokens";
@@ -142,7 +146,13 @@ export function AgentPane({
     if (images.length > 0) setViewingImages({ images, start });
   };
   const [caret, setCaret] = useState(0);
-  const followCaret = () => setCaret(input.current?.selectionStart ?? 0);
+  const caretKey = `${machineId}/${session.id}`;
+  const followCaret = () => {
+    const el = input.current;
+    if (!el) return;
+    setCaret(el.selectionStart);
+    rememberCaret(caretKey, el);
+  };
   const sentImages = useMemo(
     () => items.flatMap((item) => (item.kind === "prompt" ? item.images : [])),
     [items],
@@ -244,9 +254,9 @@ export function AgentPane({
   };
   const redoReason = (back: GoesBack | null) => redoBlocked(back, provider, session.agent, online);
   // Replaces this tab, so the message and everything after it go away with it.
-  const redo = (prompt: number, edit: boolean) => {
+  const redo = (prompt: number) => {
     setError(null);
-    request(machineId, { command: "redo_prompt", session_id: session.id, prompt_seq: prompt, edit })
+    request(machineId, { command: "redo_prompt", session_id: session.id, prompt_seq: prompt })
       .then((output) => {
         if (output.output === "session") onBranched(output.session.id);
       })
@@ -314,6 +324,15 @@ export function AgentPane({
     if (!active || active === document.body) log.current?.focus();
   }, [askingId]);
 
+  // Copy mode reads the transcript where it is, so new text mustn't scroll it away meanwhile.
+  const copyTranscript = () => {
+    if (!log.current) return;
+    scroller.stop();
+    following.current = false;
+    startCopy(domSurface(log.current));
+  };
+  useEffect(() => offerCopy(copyTranscript), []);
+
   // Moving between the transcript and the composer, and scrolling.
   useEffect(() => {
     const scrollTo = (top: (el: HTMLElement) => number) => () => {
@@ -347,6 +366,13 @@ export function AgentPane({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
+
+  // Coming back to the tab, or a question making way for the box again, finds the caret where
+  // it was left. Before paint, so it never shows at the front first.
+  const composing = !pending && !question;
+  useLayoutEffect(() => {
+    if (composing && input.current) restoreCaret(caretKey, input.current);
+  }, [composing]);
 
   // The history arrives after the pane is shown, and the keyboard went to the transcript
   // meanwhile. With nothing in it, writing is all there is to do.
@@ -467,7 +493,8 @@ export function AgentPane({
           const movedUp = el.scrollTop < lastTop.current;
           lastTop.current = el.scrollTop;
           // On its way somewhere, it can be far from the bottom without you having left it.
-          if (scroller.moving()) return;
+          // And copy mode keeps it where the cursor is, even at the bottom.
+          if (scroller.moving() || el.dataset.copy) return;
           following.current = keepFollowing(
             following.current,
             el.scrollHeight - el.scrollTop - el.clientHeight,
@@ -506,7 +533,7 @@ export function AgentPane({
                             disabled={redoReason(item.back) !== undefined}
                             title={redoReason(item.back) ?? "Edit and send again"}
                             aria-label="Edit and send again"
-                            onClick={() => redo(item.key, true)}
+                            onClick={() => redo(item.key)}
                           >
                             <Icon name="edit" />
                           </button>
@@ -590,7 +617,6 @@ export function AgentPane({
                   ) : null;
                 }
                 const reason = blocked(item);
-                const againReason = item.redo ? redoReason(item.redo.back) : "No message of yours started this answer";
                 return (
                   <Fragment key={item.key}>
                     {item.note && <div className="note">{item.note}</div>}
@@ -603,15 +629,6 @@ export function AgentPane({
                         onClick={() => branch(item)}
                       >
                         <Icon name="branch" />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={againReason !== undefined}
-                        title={againReason ?? "Send your message again for a new answer"}
-                        aria-label="Send your message again for a new answer"
-                        onClick={() => item.redo && redo(item.redo.prompt, false)}
-                      >
-                        <Icon name="redo" />
                       </button>
                     </div>
                   </Fragment>
@@ -630,6 +647,7 @@ export function AgentPane({
           )}
         </div>
       </div>
+      <CopyBar root={log} />
       <div className="dock" ref={dock}>
         <WorkPanel plan={plan} />
         {/* A request or a question takes the message box's place until it's answered. */}
@@ -657,7 +675,7 @@ export function AgentPane({
         ) : (
           suggestions.list ?? files.list
         )}
-        {!pending && !question && (
+        {composing && (
         <form
           className="composer"
           onSubmit={(event) => {
@@ -681,7 +699,7 @@ export function AgentPane({
               autoCapitalize="off"
               onChange={(event) => {
                 message.change(event.target.value);
-                setCaret(event.target.selectionStart);
+                followCaret();
               }}
               {...vim.props}
               {...suggestions.boxProps(files.focusProps(vim.props))}

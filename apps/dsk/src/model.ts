@@ -548,8 +548,6 @@ export interface AnswerEnd {
   key: number;
   note?: string;
   branchable: boolean;
-  /** The message that started this answer, to redo it, or `null` when none did. */
-  redo: { prompt: number; back: GoesBack } | null;
 }
 
 const STOP_NOTES: Record<string, string> = {
@@ -598,8 +596,8 @@ export function foldTranscript(events: SessionEvent[], view: string | null = nul
   let requestsOpen = 0;
   let waitingSince = 0;
   let previousEnd: GoesBack = "start";
-  // The message that started the answer under way, if one did.
-  let started: number | null = null;
+  // Whether a message of yours started the answer under way, so later ones only steer it.
+  let answering = false;
 
   const activity = (seq: number, at: number): Activity => {
     if (!open) {
@@ -659,9 +657,9 @@ export function foldTranscript(events: SessionEvent[], view: string | null = nul
           key: seq,
           text: kind.text,
           images: kind.images ?? [],
-          back: started === null ? previousEnd : null,
+          back: answering ? null : previousEnd,
         });
-        started ??= seq;
+        answering = true;
         break;
       case "agent_message": {
         close(at);
@@ -798,10 +796,9 @@ export function foldTranscript(events: SessionEvent[], view: string | null = nul
           key: seq,
           note: STOP_NOTES[kind.stop_reason],
           branchable,
-          redo: started === null ? null : { prompt: started, back: previousEnd },
         });
         previousEnd = branchable ? "branchable" : "unbranchable";
-        started = null;
+        answering = false;
         break;
       }
       case "error":

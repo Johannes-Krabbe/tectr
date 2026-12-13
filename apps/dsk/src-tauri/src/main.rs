@@ -365,13 +365,6 @@ fn open_with_system(path: &std::path::Path) -> Result<(), String> {
     open::that_detached(path).map_err(|error| error.to_string())
 }
 
-/// Shows the folder the config is in, with its reference and modules.
-#[tauri::command]
-fn reveal_config(store: State<'_, SharedSettings>) -> Result<(), String> {
-    let folder = lock(&store).folder().to_owned();
-    open::that_detached(folder).map_err(|error| error.to_string())
-}
-
 /// Long blocks take a while, so this stays off the threads that answer the webview.
 #[tauri::command]
 async fn highlight_code(code: String, language: String) -> Vec<highlight::Span> {
@@ -784,7 +777,6 @@ fn main() {
             config_event,
             config_key,
             open_config,
-            reveal_config,
             highlight_code,
             open_url,
             read_clipboard,
