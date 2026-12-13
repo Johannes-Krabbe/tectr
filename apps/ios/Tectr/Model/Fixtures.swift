@@ -8,6 +8,7 @@ extension Store {
     static func preview() -> Store {
         Store(
             devices: [laptop, desktop, vps],
+            nets: [home],
             workspaces: [tectrLaptop, tectrDesktop, relay],
             requests: [
                 Request(
@@ -32,7 +33,7 @@ extension Store {
                 ),
             ],
             archived: [
-                ArchivedTopic(id: "a1", workspaceID: "tectr-laptop", name: "Pairing codes", archived: "3d"),
+                ArchivedTopic(id: "a1", workspaceID: "tectr-laptop", name: "Join codes", archived: "3d"),
                 ArchivedTopic(id: "a2", workspaceID: "tectr-desktop", name: "Token build script", archived: "1w"),
             ],
             closed: [
@@ -46,7 +47,7 @@ extension Store {
                 ],
             ],
             conversations: [
-                Conversation(id: "c1", agent: "claude", title: "Fix flaky iroh relay test", cwd: "~/Developer/tectr", updated: "2h"),
+                Conversation(id: "c1", agent: "claude", title: "Fix flaky reconnect test", cwd: "~/Developer/tectr", updated: "2h"),
                 Conversation(id: "c2", agent: "codex", title: "Explain the event resume path", cwd: "~/Developer/tectr", updated: "1d"),
                 Conversation(id: "c3", agent: "claude", title: "Draft the release notes for v0.3", cwd: "~/Developer/tectr", updated: "4d"),
             ],
@@ -145,16 +146,28 @@ extension Store {
     private static let laptop = Device(
         id: "laptop", name: "Laptop", online: true, providers: [claude, codex],
         mcpServers: servers,
-        pairedClients: [PairedClient(id: "p1", name: "iPhone", paired: "3d"), PairedClient(id: "p2", name: "Desktop", paired: "2w")]
+        netID: "n1",
+        joinRequests: ["iPad"]
     )
 
     private static let desktop = Device(
         id: "desktop", name: "Desktop", online: true, providers: [claude, codex],
         mcpServers: Array(servers.prefix(2)),
-        pairedClients: [PairedClient(id: "p3", name: "iPhone", paired: "3d"), PairedClient(id: "p4", name: "Laptop", paired: "2w")]
+        netID: "n1"
     )
 
-    private static let vps = Device(id: "vps", name: "VPS", online: false, lastSeen: "2h ago", providers: [claude])
+    private static let home = Net(
+        id: "n1",
+        domain: "tail1234.ts.net",
+        members: [
+            NetMember(id: "k1", name: "Laptop", deviceID: "laptop"),
+            NetMember(id: "k2", name: "Desktop", deviceID: "desktop"),
+            NetMember(id: "k3", name: "VPS", deviceID: "vps"),
+            NetMember(id: "k4", name: "iPhone", isThisPhone: true),
+        ]
+    )
+
+    private static let vps = Device(id: "vps", name: "VPS", online: false, lastSeen: "2h ago", providers: [claude], netID: "n1")
 
     private static let commands = [
         SlashCommand(name: "review", detail: "Review the changes on this branch"),

@@ -316,7 +316,11 @@ pub const ACTIONS: &[Action] = &[
         "nav.right",
     ),
     follows("question.choose", "Choose the option", "nav.confirm"),
-    follows("question.leave", "Leave the question or request", "nav.back"),
+    follows(
+        "question.leave",
+        "Leave the question or request",
+        "nav.back",
+    ),
     once("permission.option_1", "Choose option 1", &["1"]),
     once("permission.option_2", "Choose option 2", &["2"]),
     once("permission.option_3", "Choose option 3", &["3"]),

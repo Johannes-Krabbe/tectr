@@ -2724,9 +2724,9 @@ textarea.sheet-name {
   fill: var(--color-text-primary);
 }
 
-.pairing-code { text-align: center; }
+.join-code { text-align: center; }
 
-.pairing-clock {
+.join-clock {
   display: inline-flex;
   align-items: center;
   gap: var(--space-2xs);

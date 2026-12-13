@@ -10,7 +10,7 @@ use std::fs;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use engine::{ClientStore, Device, Engine, Remote, Update};
+use engine::{ClientStore, Device, Engine, NetView, Nets, Update};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use protocol::{
     Channel, Command, CommandOutput, MachineId, SessionEvent, SessionRef, TerminalColors,
@@ -47,81 +47,74 @@ fn devices(engine: State<'_, Engine>) -> Vec<Device> {
     engine.devices()
 }
 
-/// Where this app keeps its key and the devices it paired with, if it can keep them anywhere.
-struct Pairings(Option<ClientStore>);
-
-impl Pairings {
-    fn store(&self) -> Result<&ClientStore, String> {
-        self.0
-            .as_ref()
-            .ok_or_else(|| "couldn't find a data folder to keep pairings in".to_owned())
-    }
+/// The nets this app is in, its machine's first.
+#[tauri::command]
+fn nets(engine: State<'_, Engine>) -> Vec<NetView> {
+    engine.nets()
 }
 
-/// The one pairing this app has under way: asked, with digits showing, then waiting for them
-/// to be typed on the device.
+/// The one join this app has under way on its own, for a machine without a daemon: asked,
+/// with digits showing, then waiting for them to be typed in the net.
 #[derive(Default)]
-struct PairingAttempt {
-    asked: Mutex<Option<engine::PendingPairing>>,
+struct JoinAttempt {
+    asked: Mutex<Option<engine::PendingJoin>>,
     /// Dropping it stops the wait.
     waiting: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 #[derive(serde::Serialize)]
-struct PairingDigits {
+struct JoinDigits {
     digits: String,
-    /// The device's name, where they're typed.
-    machine: String,
+    /// The name of the device that showed the code.
+    name: String,
 }
 
-/// Asks the device that showed `code` to pair, and returns the digits to type there.
+/// Asks the device that showed `code` to let this app into its net, and returns the digits
+/// to type in the net.
 #[tauri::command]
-async fn pair_device(
+async fn join_net(
     engine: State<'_, Engine>,
-    attempt: State<'_, PairingAttempt>,
+    attempt: State<'_, JoinAttempt>,
     code: String,
-) -> Result<PairingDigits, String> {
+) -> Result<JoinDigits, String> {
     let pending = engine
-        .pair(&code, &engine::this_machine_name())
+        .join(&code, &engine::this_machine_name())
         .await
         .map_err(|error| error.to_string())?;
-    let digits = PairingDigits {
+    let digits = JoinDigits {
         digits: pending.digits.clone(),
-        machine: pending.machine.name.clone(),
+        name: pending.name.clone(),
     };
     *attempt.asked.lock().unwrap_or_else(PoisonError::into_inner) = Some(pending);
     Ok(digits)
 }
 
-/// Waits for the digits from `pair_device` to be typed on the device, then keeps it.
+/// Waits for the digits from `join_net` to be typed in the net, then keeps the net.
 #[tauri::command]
-async fn finish_pairing(
+async fn finish_join(
     engine: State<'_, Engine>,
-    pairings: State<'_, Pairings>,
-    attempt: State<'_, PairingAttempt>,
+    attempt: State<'_, JoinAttempt>,
 ) -> Result<(), String> {
-    let store = pairings.store()?;
     let pending = attempt
         .asked
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .take()
-        .ok_or("nothing is pairing")?;
+        .ok_or("nothing is joining")?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
     *attempt
         .waiting
         .lock()
         .unwrap_or_else(PoisonError::into_inner) = Some(stop);
-    let url = tokio::select! {
-        url = engine.finish_pairing(pending) => url.map_err(|error| error.to_string())?,
-        _ = stopped => return Err("stopped pairing".to_owned()),
-    };
-    store.add_daemon(&url).map_err(|error| error.to_string())
+    tokio::select! {
+        joined = engine.finish_join(pending) => joined.map(|_| ()).map_err(|error| error.to_string()),
+        _ = stopped => Err("stopped joining".to_owned()),
+    }
 }
 
-/// Stops the pairing under way, and the device takes this app off its waiting list.
+/// Stops the join under way, and the device takes this app off its waiting list.
 #[tauri::command]
-fn stop_pairing(attempt: State<'_, PairingAttempt>) {
+fn stop_join(attempt: State<'_, JoinAttempt>) {
     attempt
         .asked
         .lock()
@@ -134,39 +127,20 @@ fn stop_pairing(attempt: State<'_, PairingAttempt>) {
         .take();
 }
 
-/// Stops reaching a device, and takes this app off its allowed list first while it can.
+/// Removes a member from a net this app joined on its own, through one of the net's daemons.
 #[tauri::command]
-async fn forget_device(
-    engine: State<'_, Engine>,
-    pairings: State<'_, Pairings>,
-    url: String,
-) -> Result<(), String> {
-    let store = pairings.store()?;
-    let machine = engine
-        .devices()
-        .into_iter()
-        .find(|device| device.url == url && device.connection.is_online())
-        .and_then(|device| device.state)
-        .map(|state| state.machine.id);
-    if let Some(machine) = machine {
-        let key = store.key().map_err(|error| error.to_string())?;
-        let removal = protocol::Command::RemovePairedClient {
-            key: key.public().to_string(),
-        };
-        // It may already have removed this app itself.
-        let _ = engine.request(&machine, removal).await;
-    }
-    store
-        .remove_daemon(&url)
-        .map_err(|error| error.to_string())?;
-    engine.remove_daemon(&url);
-    Ok(())
+async fn remove_member(engine: State<'_, Engine>, net: String, key: String) -> Result<(), String> {
+    engine
+        .remove_member(&net, &key)
+        .await
+        .map_err(|error| error.to_string())
 }
 
+/// Leaves a net this app joined on its own.
 #[tauri::command]
-fn client_key(pairings: State<'_, Pairings>) -> Result<String, String> {
-    let key = pairings.store()?.key().map_err(|error| error.to_string())?;
-    Ok(key.public().to_string())
+async fn leave_net(engine: State<'_, Engine>, net: String) -> Result<(), String> {
+    engine.leave_net(&net).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -457,14 +431,19 @@ async fn forward_updates(app: AppHandle, mut updates: broadcast::Receiver<Update
     loop {
         let mut devices = match updates.recv().await {
             Ok(Update::SessionEvent { .. } | Update::SessionReplayed { .. }) => false,
-            Ok(Update::DeviceChanged { .. }) | Err(RecvError::Lagged(_)) => true,
+            Ok(Update::DeviceChanged { .. } | Update::NetsChanged) | Err(RecvError::Lagged(_)) => {
+                true
+            }
             Err(RecvError::Closed) => return,
         };
         tokio::time::sleep(FRAME).await;
         loop {
             match updates.try_recv() {
                 Ok(Update::SessionEvent { .. } | Update::SessionReplayed { .. }) => {}
-                Ok(Update::DeviceChanged { .. }) | Err(TryRecvError::Lagged(_)) => devices = true,
+                Ok(Update::DeviceChanged { .. } | Update::NetsChanged)
+                | Err(TryRecvError::Lagged(_)) => {
+                    devices = true;
+                }
                 Err(TryRecvError::Empty | TryRecvError::Closed) => break,
             }
         }
@@ -473,8 +452,8 @@ async fn forward_updates(app: AppHandle, mut updates: broadcast::Receiver<Update
 }
 
 /// The same setting as the CLI: `TECTR_DAEMONS` if it's set, and otherwise this machine's
-/// daemon and every device this machine paired with.
-fn daemon_urls(store: Option<&ClientStore>) -> Vec<String> {
+/// daemon. The members of its nets come on top.
+fn daemon_urls() -> Vec<String> {
     let urls: Vec<String> = std::env::var("TECTR_DAEMONS")
         .unwrap_or_default()
         .split(',')
@@ -485,9 +464,7 @@ fn daemon_urls(store: Option<&ClientStore>) -> Vec<String> {
     if !urls.is_empty() {
         return urls;
     }
-    let mut urls = vec![protocol::local_daemon_url()];
-    urls.extend(store.iter().flat_map(|store| store.daemons()));
-    urls
+    vec![protocol::local_daemon_url()]
 }
 
 /// In full screen, macOS draws the title bar in its own window, which ignores the
@@ -605,7 +582,11 @@ fn paint_window(window: &Window) {
     #[cfg(target_os = "macos")]
     color_title_bar(
         window,
-        if window.is_fullscreen().unwrap_or(false) { color } else { Color(0, 0, 0, 0) },
+        if window.is_fullscreen().unwrap_or(false) {
+            color
+        } else {
+            Color(0, 0, 0, 0)
+        },
     );
 }
 
@@ -727,34 +708,21 @@ fn main() {
             }
         })
         .setup(|app| {
-            let store = ClientStore::default_dir().map(ClientStore::new);
-            // Without its key the app can still reach this machine's daemon.
-            let key = match store.as_ref().map(ClientStore::key).transpose() {
-                Ok(key) => key,
-                Err(error) => {
-                    eprintln!("can't reach other machines: {error}");
-                    None
-                }
-            };
             // The engine's connections run on Tauri's Tokio runtime.
             let engine = tauri::async_runtime::block_on(async {
-                let engine = match key {
-                    Some(key) => Engine::with_remote(
-                        "tectr-dsk",
-                        Remote {
-                            key,
-                            network: engine::Network::Public,
-                        },
-                    ),
-                    None => Engine::new("tectr-dsk"),
-                };
-                for url in daemon_urls(store.as_ref()) {
+                let engine = Engine::with_nets(
+                    "tectr-dsk",
+                    Nets {
+                        store: ClientStore::default_dir().map(ClientStore::new),
+                        machine_key: engine::machine_key_path(),
+                    },
+                );
+                for url in daemon_urls() {
                     engine.add_daemon(&url);
                 }
                 engine
             });
-            app.manage(Pairings(store));
-            app.manage(PairingAttempt::default());
+            app.manage(JoinAttempt::default());
             tauri::async_runtime::spawn(forward_updates(app.handle().clone(), engine.updates()));
             app.manage(engine);
 
@@ -808,11 +776,12 @@ fn main() {
             open_url,
             read_clipboard,
             write_clipboard,
-            pair_device,
-            finish_pairing,
-            stop_pairing,
-            forget_device,
-            client_key
+            nets,
+            join_net,
+            finish_join,
+            stop_join,
+            remove_member,
+            leave_net
         ])
         .run(tauri::generate_context!())
         .expect("failed to run the tectr desktop app");

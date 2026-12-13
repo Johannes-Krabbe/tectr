@@ -10,8 +10,9 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use engine::{ClientStore, Engine, Network, Remote, Update};
+use engine::{ClientStore, Engine, Nets, Update};
 use protocol::{Command, MachineId, SessionId, SessionRef, TerminalColors, TerminalId};
+
 use tokio::runtime::Runtime;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::task::JoinHandle;
@@ -50,7 +51,6 @@ pub trait TerminalSink: Send + Sync {
 #[derive(uniffi::Object)]
 pub struct Core {
     engine: Arc<Engine>,
-    store: ClientStore,
     listener: Mutex<Option<JoinHandle<()>>>,
     /// Last, so it shuts down after the engine has let go of its connections.
     runtime: Runtime,
@@ -58,8 +58,8 @@ pub struct Core {
 
 #[uniffi::export]
 impl Core {
-    /// Keeps this client's key and the devices it paired with in `data_dir`, and starts
-    /// connecting to each of those devices.
+    /// Keeps the nets this phone joins, with its key in each, in `data_dir`, and starts
+    /// connecting to their daemons.
     #[uniffi::constructor]
     pub fn new(data_dir: String, client_name: String) -> Result<Arc<Self>, CoreError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -68,25 +68,18 @@ impl Core {
             .enable_all()
             .build()
             .map_err(failed)?;
-        let store = ClientStore::new(data_dir);
-        let key = store.key().map_err(failed)?;
         let engine = {
             let _inside = runtime.enter();
-            let engine = Engine::with_remote(
+            Engine::with_nets(
                 client_name,
-                Remote {
-                    key,
-                    network: Network::Public,
+                Nets {
+                    store: Some(ClientStore::new(data_dir)),
+                    machine_key: None,
                 },
-            );
-            for url in store.daemons() {
-                engine.add_daemon(&url);
-            }
-            engine
+            )
         };
         Ok(Arc::new(Self {
             engine: Arc::new(engine),
-            store,
             listener: Mutex::new(None),
             runtime,
         }))
@@ -99,14 +92,16 @@ impl Core {
             loop {
                 let mut devices = match updates.recv().await {
                     Ok(Update::SessionEvent { .. } | Update::SessionReplayed { .. }) => false,
-                    Ok(Update::DeviceChanged { .. }) | Err(RecvError::Lagged(_)) => true,
+                    Ok(Update::DeviceChanged { .. } | Update::NetsChanged)
+                    | Err(RecvError::Lagged(_)) => true,
                     Err(RecvError::Closed) => return,
                 };
                 tokio::time::sleep(FRAME).await;
                 loop {
                     match updates.try_recv() {
                         Ok(Update::SessionEvent { .. } | Update::SessionReplayed { .. }) => {}
-                        Ok(Update::DeviceChanged { .. }) | Err(TryRecvError::Lagged(_)) => {
+                        Ok(Update::DeviceChanged { .. } | Update::NetsChanged)
+                        | Err(TryRecvError::Lagged(_)) => {
                             devices = true;
                         }
                         Err(TryRecvError::Empty | TryRecvError::Closed) => break,
@@ -128,6 +123,16 @@ impl Core {
     /// Every device as JSON: `engine::Device`s, each with its part of the tree.
     pub fn devices(&self) -> String {
         json(&self.engine.devices())
+    }
+
+    /// The nets this phone is in, as JSON: `engine::NetView`s.
+    pub fn nets(&self) -> String {
+        json(&self.engine.nets())
+    }
+
+    /// A daemon of the net that's online, to show a join code for another device.
+    pub fn online_member(&self, net_id: String) -> Option<String> {
+        self.engine.online_member(&net_id).map(|machine| machine.0)
     }
 
     /// Runs a `protocol::Command`, given as JSON, and answers with its `CommandOutput`.
@@ -224,100 +229,85 @@ impl Core {
             .terminal_ack(&MachineId(machine_id), &TerminalId(terminal_id), bytes);
     }
 
-    /// Asks the device that showed `code` to pair. `name` is what that device lists this
-    /// phone as. The answer has the digits to type on the device.
-    pub async fn pair(&self, code: String, name: String) -> Result<Arc<Pairing>, CoreError> {
+    /// Asks the device that showed `code` to let this phone into its net. `name` is what the
+    /// net lists this phone as. The answer has the digits to type on a device in the net.
+    pub async fn join(&self, code: String, name: String) -> Result<Arc<Joining>, CoreError> {
         let engine = self.engine.clone();
         let pending = self
             .runtime
-            .spawn(async move { engine.pair(&code, &name).await })
+            .spawn(async move { engine.join(&code, &name).await })
             .await
             .map_err(failed)?
             .map_err(failed)?;
-        Ok(Arc::new(Pairing {
+        Ok(Arc::new(Joining {
             digits: pending.digits.clone(),
-            machine_name: pending.machine.name.clone(),
+            machine_name: pending.name.clone(),
             pending: Mutex::new(Some(pending)),
             stop: Mutex::new(None),
         }))
     }
 
-    /// Waits for the pairing's digits to be typed on the device, then keeps the device.
-    pub async fn finish_pairing(&self, pairing: Arc<Pairing>) -> Result<(), CoreError> {
-        let pending = pairing
+    /// Waits for the digits to be typed in the net, then keeps the net. Returns its ID.
+    pub async fn finish_join(&self, joining: Arc<Joining>) -> Result<String, CoreError> {
+        let pending = joining
             .pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
-            .ok_or_else(|| failed("this pairing already finished"))?;
+            .ok_or_else(|| failed("this join already finished"))?;
         let (stop, stopped) = tokio::sync::oneshot::channel();
-        *pairing.stop.lock().unwrap_or_else(PoisonError::into_inner) = Some(stop);
+        *joining.stop.lock().unwrap_or_else(PoisonError::into_inner) = Some(stop);
         let engine = self.engine.clone();
-        let url = self
-            .runtime
+        self.runtime
             .spawn(async move {
                 tokio::select! {
-                    url = engine.finish_pairing(pending) => url.map_err(failed),
-                    _ = stopped => Err(failed("stopped pairing")),
+                    id = engine.finish_join(pending) => id.map_err(failed),
+                    _ = stopped => Err(failed("stopped joining")),
                 }
             })
             .await
-            .map_err(failed)??;
-        self.store.add_daemon(&url).map_err(failed)
+            .map_err(failed)?
     }
 
-    /// Stops reaching a device, and takes this phone off its allowed list first while it can.
-    pub async fn forget(&self, url: String) -> Result<(), CoreError> {
-        let machine = self
-            .engine
-            .devices()
-            .into_iter()
-            .find(|device| device.url == url && device.connection.is_online())
-            .and_then(|device| device.state)
-            .map(|state| state.machine.id);
-        if let Some(machine) = machine {
-            let key = self.client_key()?;
-            let engine = self.engine.clone();
-            // It may already have removed this phone itself.
-            let _ = self
-                .runtime
-                .spawn(async move {
-                    engine
-                        .request(&machine, Command::RemovePairedClient { key })
-                        .await
-                })
-                .await;
-        }
-        self.store.remove_daemon(&url).map_err(failed)?;
-        self.engine.remove_daemon(&url);
-        Ok(())
+    /// Removes a member from the net through one of its daemons.
+    pub async fn remove_member(&self, net_id: String, key: String) -> Result<(), CoreError> {
+        let engine = self.engine.clone();
+        self.runtime
+            .spawn(async move { engine.remove_member(&net_id, &key).await })
+            .await
+            .map_err(failed)?
+            .map_err(failed)
     }
 
-    /// This phone's public key, which paired devices list it by.
-    pub fn client_key(&self) -> Result<String, CoreError> {
-        let key = self.store.key().map_err(failed)?;
-        Ok(key.public().to_string())
+    /// Takes this phone out of the net, telling the net if a daemon of it is online, and
+    /// forgets the net.
+    pub async fn leave_net(&self, net_id: String) -> Result<(), CoreError> {
+        let engine = self.engine.clone();
+        self.runtime
+            .spawn(async move { engine.leave_net(&net_id).await })
+            .await
+            .map_err(failed)
     }
 }
 
-/// A pairing whose digits someone types on the device. Stopping it, or letting it go, takes
-/// this phone off the device's waiting list.
+/// A join whose digits someone types in the net. Stopping it, or letting it go, takes this
+/// phone off the daemon's waiting list.
 #[derive(uniffi::Object)]
-pub struct Pairing {
+pub struct Joining {
     digits: String,
     machine_name: String,
-    pending: Mutex<Option<engine::PendingPairing>>,
-    /// Dropping it stops `finish_pairing`.
+    pending: Mutex<Option<engine::PendingJoin>>,
+    /// Dropping it stops `finish_join`.
     stop: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 #[uniffi::export]
-impl Pairing {
+impl Joining {
     pub fn digits(&self) -> String {
         self.digits.clone()
     }
 
-    /// The device's name, where the digits are typed.
+    /// The name of the device that showed the code.
     pub fn machine_name(&self) -> String {
         self.machine_name.clone()
     }
@@ -361,13 +351,12 @@ mod tests {
     }
 
     #[test]
-    fn a_new_phone_has_no_devices_and_keeps_its_key() {
+    fn a_new_phone_is_in_no_net() {
         let dir = tempfile::tempdir().unwrap();
-        let first = core(&dir);
-        assert_eq!(first.devices(), "[]");
-        let key = first.client_key().unwrap();
-        drop(first);
-        assert_eq!(core(&dir).client_key().unwrap(), key);
+        let core = core(&dir);
+        assert_eq!(core.devices(), "[]");
+        assert_eq!(core.nets(), "[]");
+        assert!(block_on(core.join("not a code".into(), "Phone".into())).is_err());
     }
 
     #[test]

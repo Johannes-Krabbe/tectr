@@ -196,7 +196,9 @@ public extension Command {
         return Command("fork_session", fields)
     }
 
-    static func removePairedClient(key: String) -> Command { Command("remove_paired_client", ["key": key]) }
+    static let startAddingDevice = Command("start_adding_device")
+    static func confirmDevice(digits: String) -> Command { Command("confirm_device", ["digits": digits]) }
+    static let stopAddingDevice = Command("stop_adding_device")
 }
 
 /// The engine, for the app: daemon connections, merged state and actions, decoded. It's safe
@@ -204,7 +206,8 @@ public extension Command {
 public final class Engine: Sendable {
     private let core: Core
 
-    /// Keeps this phone's key and paired devices in `folder`, and starts connecting to them.
+    /// Keeps the nets this phone joins, with its key in each, in `folder`, and starts
+    /// connecting to their daemons.
     public init(folder: URL, clientName: String) throws {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         core = try plain { try Core(dataDir: folder.path, clientName: clientName) }
@@ -218,6 +221,16 @@ public final class Engine: Sendable {
 
     public func devices() -> [Wire.Device] {
         decode([Wire.Device].self, core.devices()) ?? []
+    }
+
+    /// The nets this phone is in.
+    public func nets() -> [Wire.NetView] {
+        decode([Wire.NetView].self, core.nets()) ?? []
+    }
+
+    /// A daemon of the net that's online, to show a join code for another device.
+    public func onlineMember(of netId: String) -> String? {
+        core.onlineMember(netId: netId)
     }
 
     public func request(_ machineId: String, _ command: Command) async throws -> Wire.CommandOutput {
@@ -274,27 +287,30 @@ public final class Engine: Sendable {
         core.terminalAck(machineId: machineId, terminalId: terminalId, bytes: bytes)
     }
 
-    /// Asks the device that showed `code` to pair. The answer has the digits to type there.
-    public func pair(code: String, name: String) async throws -> PendingPairing {
-        PendingPairing(try await plain { try await core.pair(code: code, name: name) })
+    /// Asks the device that showed `code` to let this phone into its net. The answer has the
+    /// digits to type on a device in the net.
+    public func join(code: String, name: String) async throws -> PendingJoin {
+        PendingJoin(try await plain { try await core.join(code: code, name: name) })
     }
 
-    /// Waits for the pairing's digits to be typed on the device, then keeps the device.
-    public func finishPairing(_ pairing: PendingPairing) async throws {
-        try await plain { try await core.finishPairing(pairing: pairing.inner) }
+    /// Waits for the digits to be typed in the net, then keeps the net. Returns its ID.
+    public func finishJoin(_ join: PendingJoin) async throws -> String {
+        try await plain { try await core.finishJoin(joining: join.inner) }
     }
 
-    public func forget(url: String) async throws {
-        try await plain { try await core.forget(url: url) }
+    /// Removes a member from the net, through one of its daemons.
+    public func removeMember(_ key: String, from netId: String) async throws {
+        try await plain { try await core.removeMember(netId: netId, key: key) }
+    }
+
+    /// Takes this phone out of the net, telling it when a daemon is online, and forgets it.
+    public func leave(_ netId: String) async throws {
+        try await plain { try await core.leaveNet(netId: netId) }
     }
 
     /// Why a prompt can't run, when it's an agent command for something tectr sets itself.
     public static func refusal(of prompt: String) -> String? {
         refusedPrompt(prompt: prompt)
-    }
-
-    public func clientKey() throws -> String {
-        try plain { try core.clientKey() }
     }
 
     private func decode<T: Decodable>(_ type: T.Type, _ json: String) -> T? {
@@ -324,15 +340,15 @@ private func plain<T>(_ body: () async throws -> T) async throws -> T {
     }
 }
 
-/// A pairing whose digits someone types on the device. Stopping it, or letting it go, takes
-/// this phone off the device's waiting list.
-public final class PendingPairing: Sendable {
-    fileprivate let inner: Pairing
+/// A join whose digits someone types in the net. Stopping it, or letting it go, takes this
+/// phone off the daemon's waiting list.
+public final class PendingJoin: Sendable {
+    fileprivate let inner: Joining
     public let digits: String
-    /// The device's name, where the digits are typed.
+    /// The name of the device that showed the code.
     public let machineName: String
 
-    fileprivate init(_ inner: Pairing) {
+    fileprivate init(_ inner: Joining) {
         self.inner = inner
         digits = inner.digits()
         machineName = inner.machineName()

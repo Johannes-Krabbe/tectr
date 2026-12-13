@@ -23,10 +23,19 @@ struct SettingsSheet: View {
                             }
                         }
                     }
+                }
+                Section("Nets") {
+                    ForEach(store.nets) { net in
+                        NavigationLink {
+                            NetView(netID: net.id)
+                        } label: {
+                            LabeledContent(net.domain, value: "\(net.members.count)")
+                        }
+                    }
                     NavigationLink {
-                        AddDeviceView()
+                        JoinNetView()
                     } label: {
-                        Label("Add a device", systemImage: "plus")
+                        Label("Join a net", systemImage: "plus")
                     }
                 }
                 Section("This app") {

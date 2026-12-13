@@ -11,7 +11,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use engine::{ClientStore, Connection, Device, Engine, Remote};
+use engine::{ClientStore, Connection, Device, Engine, Nets};
 use protocol::{
     Approval, ArchiveRisk, ArchivedTopic, ClosedWorkspace, Command, CommandOutput, Conversation,
     MachineId, MoveTarget, PermissionMode, SessionEvent, SessionEventKind, SessionId, SessionRef,
@@ -24,8 +24,9 @@ use tokio::sync::broadcast::error::RecvError;
 #[derive(Parser)]
 #[command(name = "tectr", version)]
 struct Cli {
-    /// Daemon URLs. Repeat the flag or separate them with commas. Without it, the CLI
-    /// uses this machine's daemon and every daemon it paired with.
+    /// Daemon URLs on this machine. Repeat the flag or separate them with commas. Without
+    /// it, the CLI uses this machine's daemon. Either way it also reaches every daemon in
+    /// the nets it's in.
     #[arg(
         long = "daemon",
         env = "TECTR_DAEMONS",
@@ -224,27 +225,37 @@ enum Cmd {
         #[command(subcommand)]
         command: mcp::McpCmd,
     },
-    /// Show a code that lets one more machine in. Run it on the machine to reach, then
-    /// `tectr add-device <code>` on the one that wants in, and type the digits it shows here.
-    Pair,
-    /// Pair with a device on another machine using the code `tectr pair` showed there. It
-    /// shows digits to type there.
-    AddDevice { code: String },
-    /// Stop reaching a paired device, and take this machine off its allowed list if it's online.
-    RemoveDevice {
-        /// The device's name, machine ID prefix or URL.
-        device: String,
+    /// Join nets, let devices into them, and remove members.
+    Net {
+        #[command(subcommand)]
+        command: NetCmd,
     },
     /// Restart this machine's daemon, which stops its agents until their next prompt. It
     /// picks up a new binary and changes to the login shell's environment.
     Restart,
-    /// Take a machine off this device's allowed list, disconnecting it.
-    Unpair {
-        /// The client's name or key prefix, as `tectr status` lists it.
-        client: String,
-        /// The device to change, by name or ID prefix. Needed only with more than one daemon.
+}
+
+/// A net is a set of devices that trust each other completely, inside one Tailscale
+/// tailnet. Every member reaches every member's daemon.
+#[derive(Subcommand)]
+enum NetCmd {
+    /// Start a net with this machine as its first member. Needs Tailscale with MagicDNS on.
+    Create,
+    /// Show a code that lets one more device in, then type the digits that device shows.
+    Add {
+        /// The daemon to show the code, by name or ID prefix. Defaults to this machine's.
         #[arg(long)]
         on: Option<String>,
+    },
+    /// Join the net of the device that showed `code`. This machine's daemon joins it, or
+    /// this CLI alone when the machine has none.
+    Join { code: String },
+    /// List the nets and their members.
+    Members,
+    /// Remove a member, this machine included, which is how it leaves.
+    Remove {
+        /// The member's name or key prefix, as `tectr net members` lists it.
+        member: String,
     },
 }
 
@@ -277,27 +288,24 @@ async fn main() -> Result<()> {
     if let Cmd::Restart = cli.command {
         return restart::run().await;
     }
-    let store = ClientStore::default_dir().map(ClientStore::new);
-    let engine = match &store {
-        Some(store) => Engine::with_remote(
-            "tectr-cli",
-            Remote {
-                key: store.key()?,
-                network: engine::Network::Public,
-            },
-        ),
-        None => Engine::new("tectr-cli"),
-    };
+    let engine = Engine::with_nets(
+        "tectr-cli",
+        Nets {
+            store: ClientStore::default_dir().map(ClientStore::new),
+            machine_key: engine::machine_key_path(),
+        },
+    );
     if cli.daemons.is_empty() {
         engine.add_daemon(&protocol::local_daemon_url());
-        for url in store.iter().flat_map(ClientStore::daemons) {
-            engine.add_daemon(&url);
-        }
     }
     for url in &cli.daemons {
         engine.add_daemon(url);
     }
     engine.wait_until_settled().await;
+    // The machine's daemon names the members of its net, which only now get dialed.
+    if !engine.nets().is_empty() {
+        engine.wait_until_settled().await;
+    }
 
     match cli.command {
         Cmd::Status => print_status(&engine),
@@ -672,93 +680,128 @@ async fn main() -> Result<()> {
         }
         Cmd::Terminal { command } => terminal::run(&engine, command).await?,
         Cmd::Mcp { command } => mcp::run(&engine, command).await?,
-        Cmd::Pair => {
-            let machine = choose_local_machine(&engine)?;
-            if let CommandOutput::Pairing { code, .. } =
-                engine.request(&machine, Command::StartPairing).await?
-            {
-                println!("{code}");
-                eprintln!(
-                    "On the other machine, run: tectr add-device {code}\nThen type the digits it shows here. The code works for 5 minutes."
-                );
-                confirm_pairing(&engine, &machine).await?;
-            }
-        }
-        Cmd::AddDevice { code } => {
-            let store = store.context("couldn't find a data directory to keep pairings in")?;
-            let pending = engine.pair(&code, &engine::this_machine_name()).await?;
-            eprintln!(
-                "On {}, type {}",
-                pending.machine.name,
-                spaced_digits(&pending.digits)
-            );
-            let url = engine.finish_pairing(pending).await?;
-            store.add_daemon(&url)?;
-            println!("paired with {url}");
-        }
-        Cmd::RemoveDevice { device } => {
-            let store = store.context("couldn't find a data directory to keep pairings in")?;
-            let found = engine.devices().into_iter().find(|candidate| {
-                candidate.url == device
-                    || candidate.state.as_ref().is_some_and(|state| {
-                        state.machine.name == device || state.machine.id.0.starts_with(&device)
-                    })
-            });
-            let Some(found) = found.filter(|found| store.daemons().contains(&found.url)) else {
-                bail!("no paired device matches {device}");
-            };
-            if let Some(state) = &found.state
-                && found.connection.is_online()
-            {
-                let key = store.key()?.public().to_string();
-                // It may already have removed this machine itself.
-                let _ = engine
-                    .request(&state.machine.id, Command::RemovePairedClient { key })
-                    .await;
-            }
-            store.remove_daemon(&found.url)?;
-            engine.remove_daemon(&found.url);
-        }
-        Cmd::Unpair { client, on } => {
-            let machine = choose_machine(&engine, on.as_deref())?;
-            let clients: Vec<_> = online_devices(&engine)
-                .into_iter()
-                .filter_map(|device| device.state)
-                .filter(|state| state.machine.id == machine)
-                .flat_map(|state| state.paired_clients)
-                .filter(|paired| paired.name == client || paired.key.starts_with(&client))
-                .collect();
-            let key = match clients.as_slice() {
-                [paired] => paired.key.clone(),
-                [] => bail!("no paired client matches {client}"),
-                _ => bail!("{client} is ambiguous"),
-            };
-            engine
-                .request(&machine, Command::RemovePairedClient { key })
-                .await?;
-        }
+        Cmd::Net { command } => net(&engine, command).await?,
         Cmd::Restart => unreachable!("handled before connecting"),
     }
     Ok(())
 }
 
-/// Asks for the digits the other machine shows until they pair it. Running out of input
-/// stops the pairing, so the code doesn't stay open with nobody to confirm it.
-async fn confirm_pairing(engine: &Engine, machine: &MachineId) -> Result<()> {
+async fn net(engine: &Engine, command: NetCmd) -> Result<()> {
+    match command {
+        NetCmd::Create => {
+            let machine = choose_local_machine(engine)?;
+            engine.request(&machine, Command::CreateNet).await?;
+            println!("started a net");
+        }
+        NetCmd::Add { on } => {
+            let machine = match on {
+                Some(on) => choose_machine(engine, Some(&on))?,
+                None => choose_local_machine(engine)?,
+            };
+            if let CommandOutput::JoinCode { code, .. } =
+                engine.request(&machine, Command::StartAddingDevice).await?
+            {
+                println!("{code}");
+                eprintln!(
+                    "On the other device, run: tectr net join {code}\nThen type the digits it shows here. The code works for 5 minutes."
+                );
+                confirm_device(engine, &machine).await?;
+            }
+        }
+        NetCmd::Join { code } => {
+            let local = online_devices(engine)
+                .into_iter()
+                .find(|device| protocol::member_key(&device.url).is_none())
+                .and_then(|device| device.state);
+            match local {
+                Some(state) => {
+                    let machine = state.machine.id;
+                    let CommandOutput::Joining { digits, name } =
+                        engine.request(&machine, Command::JoinNet { code }).await?
+                    else {
+                        bail!("the daemon answered in a way this CLI doesn't know");
+                    };
+                    eprintln!(
+                        "On a device in the net, type {} for {name}",
+                        spaced_digits(&digits)
+                    );
+                    engine.request(&machine, Command::FinishJoiningNet).await?;
+                }
+                None => {
+                    let pending = engine.join(&code, &engine::this_machine_name()).await?;
+                    eprintln!(
+                        "On a device in the net, type {} for {}",
+                        spaced_digits(&pending.digits),
+                        pending.name
+                    );
+                    engine.finish_join(pending).await?;
+                }
+            }
+            println!("joined the net");
+        }
+        NetCmd::Members => {
+            for net in engine.nets() {
+                println!("net {} on {}", short(&net.id), net.domain);
+                for member in &net.members {
+                    let this = if member.key == net.key {
+                        " (this device)"
+                    } else {
+                        ""
+                    };
+                    let address = member.address.as_deref().unwrap_or("no daemon");
+                    println!("  {} {}{this} {address}", short(&member.key), member.name);
+                }
+            }
+        }
+        NetCmd::Remove { member } => {
+            let found: Vec<_> = engine
+                .nets()
+                .into_iter()
+                .flat_map(|net| {
+                    net.members
+                        .iter()
+                        .filter(|m| m.name == member || m.key.starts_with(&member))
+                        .map(|m| (net.clone(), m.key.clone()))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let (net, key) = match found.as_slice() {
+                [one] => one.clone(),
+                [] => bail!("no member matches {member}"),
+                _ => bail!("{member} is ambiguous"),
+            };
+            if net.machine {
+                let machine = choose_local_machine(engine)?;
+                engine
+                    .request(&machine, Command::RemoveNetMember { key })
+                    .await?;
+            } else if key == net.key {
+                engine.leave_net(&net.id).await;
+            } else {
+                engine.remove_member(&net.id, &key).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Asks for the digits the other device shows until it's in. Running out of input stops
+/// adding, so the code doesn't stay open with nobody to confirm it.
+async fn confirm_device(engine: &Engine, machine: &MachineId) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     loop {
         eprint!("Digits: ");
         let Some(line) = lines.next_line().await? else {
-            engine.request(machine, Command::CancelPairing).await?;
-            bail!("stopped pairing");
+            engine.request(machine, Command::StopAddingDevice).await?;
+            bail!("stopped adding a device");
         };
         if line.trim().is_empty() {
             continue;
         }
-        let confirm = Command::ConfirmPairing { digits: line };
+        let confirm = Command::ConfirmDevice { digits: line };
         match engine.request(machine, confirm).await {
-            Ok(CommandOutput::Paired { client }) => {
-                println!("paired {}", client.name);
+            Ok(CommandOutput::DeviceAdded { member }) => {
+                println!("added {}", member.name);
                 return Ok(());
             }
             Ok(_) => return Ok(()),
@@ -778,11 +821,11 @@ fn spaced_digits(digits: &str) -> String {
     )
 }
 
-/// Pairing starts on the device itself, so it's the daemon reached over loopback.
+/// This machine's daemon, the one reached over loopback.
 fn choose_local_machine(engine: &Engine) -> Result<MachineId> {
     online_devices(engine)
         .into_iter()
-        .find(|device| protocol::remote_daemon_key(&device.url).is_none())
+        .find(|device| protocol::member_key(&device.url).is_none())
         .and_then(|device| device.state)
         .map(|state| state.machine.id)
         .with_context(|| {
@@ -1068,6 +1111,7 @@ fn print_status(engine: &Engine) {
             Connection::Online { stalled: true } => "not responding".to_owned(),
             Connection::Offline { .. } => "offline".to_owned(),
             Connection::Asleep => "asleep".to_owned(),
+            Connection::NotOnTailnet { tailnet } => format!("not on the tailnet {tailnet}"),
             Connection::Incompatible {
                 daemon_min,
                 daemon_max,
@@ -1083,8 +1127,19 @@ fn print_status(engine: &Engine) {
         if let Some(line) = mcp::status_line(state) {
             println!("  {line}");
         }
-        for client in &state.paired_clients {
-            println!("  paired client {} {}", short(&client.key), client.name);
+        if let Some(net) = &state.net {
+            println!(
+                "  net {} on {}, {} members",
+                short(&net.id),
+                net.domain,
+                net.members.len()
+            );
+            if let Some(problem) = &net.problem {
+                println!("    members can't reach it: {problem}");
+            }
+        }
+        for request in &state.join_requests {
+            println!("  waiting to join: {}", request.name);
         }
         for workspace in &state.workspaces {
             println!(

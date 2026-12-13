@@ -297,7 +297,7 @@ function deviceWith(connection: Device["connection"], named = true): Device {
   const state: DaemonState | null = named
     ? { machine: { id: "m1", name: "Laptop" }, workspaces: [], approvals: [] }
     : null;
-  return { url: "iroh://abc", connection, state, last_seen_ms: null };
+  return { url: "net://abc", net: "n1", connection, state, last_seen_ms: null };
 }
 
 test("a device that answers has nothing to say", () => {
@@ -311,6 +311,7 @@ test("a pane says what keeps its device from answering, worst first", () => {
   assert.equal(text({ state: "online", stalled: true }, true), "Laptop isn't responding");
   assert.equal(text({ state: "offline", reason: "gone" }, true), "Laptop is offline");
   assert.equal(text({ state: "asleep" }, true), "Laptop is asleep");
+  assert.equal(text({ state: "not_on_tailnet", tailnet: "t.ts.net" }), "Laptop is on another tailnet");
   assert.equal(text({ state: "incompatible", daemon_min: 7, daemon_max: 8 }), "Laptop needs an update");
 });
 
@@ -319,6 +320,7 @@ test("reconnecting is offered only for a device that isn't connected", () => {
     deviceNotice(deviceWith(connection), true)?.reconnect;
   assert.equal(offers({ state: "offline", reason: "gone" }), true);
   assert.equal(offers({ state: "asleep" }), true);
+  assert.equal(offers({ state: "not_on_tailnet", tailnet: "t.ts.net" }), true);
   assert.equal(offers({ state: "incompatible", daemon_min: 7, daemon_max: 8 }), true);
   assert.equal(offers({ state: "online", stalled: true }), false);
   assert.equal(offers({ state: "online", stalled: false }), false);
@@ -326,7 +328,7 @@ test("reconnecting is offered only for a device that isn't connected", () => {
 
 test("an offline device's notice carries why, and one never reached goes by its address", () => {
   const notice = deviceNotice(deviceWith({ state: "offline", reason: "the device stopped answering" }, false), false);
-  assert.equal(notice?.text, "iroh://abc is offline");
+  assert.equal(notice?.text, "net://abc is offline");
   assert.equal(notice?.detail, "the device stopped answering");
 });
 

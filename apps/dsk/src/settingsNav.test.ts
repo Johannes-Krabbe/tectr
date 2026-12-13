@@ -49,12 +49,12 @@ test("moving down from the app's last section lands on the first device's first"
 });
 
 test("a device's settings are found by device and section", () => {
-  const index = entryIndex(entries, { kind: "device_settings", machineId: "m2", section: "pairing" });
+  const index = entryIndex(entries, { kind: "device_settings", machineId: "m2", section: "mcp" });
   assert.equal(index, entries.length - 1);
 });
 
 test("a view without a section, or with one that's gone, is at the first of its settings", () => {
-  assert.equal(entryIndex(entries, { kind: "device_settings", machineId: "m2" }), app.length + 4);
+  assert.equal(entryIndex(entries, { kind: "device_settings", machineId: "m2" }), app.length + DEVICE_SECTIONS.length);
   assert.equal(entryIndex(entries, { kind: "app_settings", section: "gone" }), 0);
   assert.equal(sectionOf(app, "gone").id, "general");
   assert.equal(sectionOf(app, undefined).id, "general");

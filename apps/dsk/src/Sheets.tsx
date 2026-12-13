@@ -16,14 +16,14 @@ import {
   type Command,
   type CommandOutput,
   errorText,
-  finishPairing,
+  finishJoin,
   type Folder,
-  pairDevice,
-  type PairingRequest,
+  type JoinRequest,
+  joinNet,
   type Repo,
   request,
   type Session,
-  stopPairing,
+  stopJoin,
   type Topic,
   type Workspace,
 } from "./engine";
@@ -41,7 +41,7 @@ import {
   suggestNew,
   type Suggestion,
 } from "./pathInput";
-import { countdown, spacedDigits } from "./pairing";
+import { countdown, looksLikeJoinCode, spacedDigits } from "./joining";
 import { Icon } from "./ui/Icon";
 import { QrCode } from "./ui/QrCode";
 import { showToast } from "./toast";
@@ -60,8 +60,10 @@ export type SheetRequest =
       fromSidebar: boolean;
     }
   | { kind: "move"; machineId: string; topic: Topic; choice: MoveChoice }
-  | { kind: "pairing"; machineId: string; deviceName: string; code: string; expiresAtMs: number }
-  | { kind: "add_device" }
+  /** A code from the daemon of `machineId`, which lets a device join its net. */
+  | { kind: "add_device"; machineId: string; deviceName: string; code: string; expiresAtMs: number }
+  /** Joins through this machine's daemon, `machineId`, or with this app alone when it has none. */
+  | { kind: "join_net"; machineId?: string }
   /** Something that can't be undone, which runs once confirmed. */
   | {
       kind: "confirm";
@@ -73,7 +75,9 @@ export type SheetRequest =
       command: Command;
       /** What happens once it's done, with the daemon's answer. */
       then?: (output: CommandOutput) => void;
-    };
+    }
+  /** Something that can't be undone and isn't one daemon command, which runs once confirmed. */
+  | { kind: "confirm_action"; where: string; hint?: string; action: string; run: () => Promise<unknown> };
 
 const CANCEL_KEY: [ActionId, string][] = [["sheet.cancel", "Escape"]];
 
@@ -572,6 +576,33 @@ function ConfirmSheet({
   );
 }
 
+function ConfirmActionSheet({
+  sheet,
+  onClose,
+  onDone,
+}: {
+  sheet: Extract<SheetRequest, { kind: "confirm_action" }>;
+  onClose: () => void;
+  onDone: (output: CommandOutput) => void;
+}) {
+  return (
+    <Sheet
+      where={sheet.where}
+      action={sheet.action}
+      hint={sheet.hint}
+      canSubmit
+      dangerous
+      returnsFocus
+      run={async () => {
+        await sheet.run();
+        return { output: "done" };
+      }}
+      onClose={onClose}
+      onDone={onDone}
+    />
+  );
+}
+
 function RenameSheet({
   sheet,
   onClose,
@@ -692,28 +723,28 @@ function MoveSheet({
   );
 }
 
-/** Shows the code that lets machines ask to pair, and a new one each time it runs out. Once one
- * asks, it shows digits that are typed here to let it in, so someone who only saw the code
- * stays out. Closing stops the code and turns away every machine still waiting. The daemon
+/** Shows the code that lets a device ask to join the net, and a new one each time it runs out.
+ * Once one asks, it shows digits that are typed here to let it in, so someone who only saw the
+ * code stays out. Closing stops the code and turns away every device still waiting. The daemon
  * still takes a code for a short grace after the clock here reaches zero. */
-function PairingSheet({
+function AddDeviceSheet({
   sheet,
   requests,
   onClose,
   onDone,
 }: {
-  sheet: Extract<SheetRequest, { kind: "pairing" }>;
-  requests: PairingRequest[];
+  sheet: Extract<SheetRequest, { kind: "add_device" }>;
+  requests: JoinRequest[];
   onClose: () => void;
   onDone: (output: CommandOutput) => void;
 }) {
-  const [pairing, setPairing] = useState({ code: sheet.code, expiresAtMs: sheet.expiresAtMs });
+  const [shown, setShown] = useState({ code: sheet.code, expiresAtMs: sheet.expiresAtMs });
   const [now, setNow] = useState(Date.now);
   const [failure, setFailure] = useState<string | null>(null);
   const [digits, setDigits] = useState("");
   const renewing = useRef(false);
   const closed = useRef(false);
-  const left = pairing.expiresAtMs - now;
+  const left = shown.expiresAtMs - now;
   const asked = requests.length > 0;
   const typed = digits.replace(/\s/g, "");
 
@@ -722,19 +753,19 @@ function PairingSheet({
     return () => clearInterval(timer);
   }, []);
 
-  // Machines already waiting keep waiting while the code renews.
+  // Devices already waiting keep waiting while the code renews.
   useEffect(() => {
     if (left > 0 || renewing.current || failure !== null) return;
     renewing.current = true;
-    request(sheet.machineId, { command: "start_pairing" })
+    request(sheet.machineId, { command: "start_adding_device" })
       .then((output) => {
-        if (output.output !== "pairing") return;
+        if (output.output !== "join_code") return;
         // Closed while asking: the new code would sit open with nothing showing it.
         if (closed.current) {
-          request(sheet.machineId, { command: "cancel_pairing" }).catch(() => {});
+          request(sheet.machineId, { command: "stop_adding_device" }).catch(() => {});
           return;
         }
-        setPairing({ code: output.code, expiresAtMs: output.expires_at_ms });
+        setShown({ code: output.code, expiresAtMs: output.expires_at_ms });
       })
       .catch((reason) => setFailure(errorText(reason)))
       .finally(() => {
@@ -744,19 +775,19 @@ function PairingSheet({
 
   const waiting =
     requests.length > 1
-      ? `${requests.length} machines are waiting, so someone else has the code`
+      ? `${requests.length} devices are waiting, so someone else has the code`
       : `Type the digits ${requests[0]?.name ?? ""} shows`;
 
   return (
     <Sheet
-      where={`Pair another machine with ${sheet.deviceName}`}
-      action={asked ? "Pair" : "Copy"}
+      where={`Add a device to the net, through ${sheet.deviceName}`}
+      action={asked ? "Add" : "Copy"}
       hint={
         failure ??
         (asked ? (
           waiting
         ) : (
-          <span className="pairing-clock">
+          <span className="join-clock">
             <Icon name="expires" />
             {countdown(left)}
           </span>
@@ -768,32 +799,32 @@ function PairingSheet({
       input={digits}
       run={async () => {
         if (!asked) {
-          await invoke("write_clipboard", { text: pairing.code });
+          await invoke("write_clipboard", { text: shown.code });
           showToast("Copied the code");
           return null;
         }
         const output = await request(sheet.machineId, {
-          command: "confirm_pairing",
+          command: "confirm_device",
           digits: typed,
         });
-        if (output.output === "paired") showToast(`Paired ${output.client.name}`);
+        if (output.output === "device_added") showToast(`Added ${output.member.name}`);
         return output;
       }}
       onClose={() => {
         closed.current = true;
-        // After a pairing there's nothing left to stop.
-        request(sheet.machineId, { command: "cancel_pairing" }).catch(() => {});
+        // Once a device is in there's nothing left to stop.
+        request(sheet.machineId, { command: "stop_adding_device" }).catch(() => {});
         onClose();
       }}
       onDone={onDone}
     >
       {asked ? (
         <input
-          className="sheet-name code pairing-code"
+          className="sheet-name code join-code"
           autoFocus
           value={digits}
           placeholder="000 000"
-          aria-label="Digits the other machine shows"
+          aria-label="Digits the other device shows"
           inputMode="numeric"
           autoComplete="off"
           spellCheck={false}
@@ -801,12 +832,12 @@ function PairingSheet({
         />
       ) : (
         <>
-          <QrCode text={pairing.code} label="Pairing code as a QR code" />
+          <QrCode text={shown.code} label="Join code as a QR code" />
           <input
-            className="sheet-name code pairing-code"
+            className="sheet-name code join-code"
             readOnly
-            value={pairing.code}
-            aria-label="Pairing code"
+            value={shown.code}
+            aria-label="Join code"
             spellCheck={false}
           />
         </>
@@ -815,40 +846,53 @@ function PairingSheet({
   );
 }
 
-/** A code looks like `tectr-<key>-<secret>`, which is all this checks before asking. */
-const looksLikeCode = (text: string) => /^tectr-[A-Za-z0-9]+-[A-Za-z0-9]+$/.test(text.trim());
-
-/** Pastes a code, then shows the digits to type on that device until they are. */
-function AddDeviceSheet({
+/** Pastes a code, then shows the digits to type in the net until they are. Through this
+ * machine's daemon when it has one, which then joins with this app, and with this app alone
+ * otherwise. */
+function JoinNetSheet({
+  sheet,
   onClose,
   onDone,
 }: {
+  sheet: Extract<SheetRequest, { kind: "join_net" }>;
   onClose: () => void;
   onDone: (output: CommandOutput) => void;
 }) {
   const [code, setCode] = useState("");
-  const [asked, setAsked] = useState<{ digits: string; machine: string } | null>(null);
+  const [asked, setAsked] = useState<{ digits: string; name: string } | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const closed = useRef(false);
+  const { machineId } = sheet;
+
+  const ask = async (): Promise<{ digits: string; name: string }> => {
+    if (machineId === undefined) return joinNet(code.trim());
+    const output = await request(machineId, { command: "join_net", code: code.trim() });
+    if (output.output !== "joining") throw new Error("The device answered in a way this app doesn't know");
+    return { digits: output.digits, name: output.name };
+  };
+  const finish = (): Promise<unknown> =>
+    machineId === undefined ? finishJoin() : request(machineId, { command: "finish_joining_net" });
+  const stop = (): Promise<unknown> =>
+    machineId === undefined ? stopJoin() : request(machineId, { command: "cancel_joining_net" });
 
   return (
     <Sheet
-      where="Add a device"
-      action="Pair"
+      where="Join a net"
+      action="Join"
       hint={
         asked
-          ? `Type these on ${asked.machine}`
-          : (failure ?? "Pair another machine shows the code there")
+          ? `Type these on a device in the net, like ${asked.name}`
+          : (failure ?? "Add a device, on a device in the net, shows the code")
       }
-      canSubmit={!asked && looksLikeCode(code)}
+      canSubmit={!asked && looksLikeJoinCode(code)}
       run={async () => {
         setFailure(null);
-        const prompt = await pairDevice(code.trim());
+        const prompt = await ask();
         setAsked(prompt);
-        finishPairing()
+        finish()
           .then(() => {
             if (closed.current) return;
-            showToast(`Paired with ${prompt.machine}`);
+            showToast("Joined the net");
             onDone({ output: "done" });
             onClose();
           })
@@ -861,7 +905,7 @@ function AddDeviceSheet({
       }}
       onClose={() => {
         closed.current = true;
-        if (asked) stopPairing().catch(() => {});
+        if (asked) stop().catch(() => {});
         onClose();
       }}
       onDone={onDone}
@@ -869,10 +913,10 @@ function AddDeviceSheet({
     >
       {asked ? (
         <input
-          className="sheet-name code pairing-code"
+          className="sheet-name code join-code"
           readOnly
           value={spacedDigits(asked.digits)}
-          aria-label="Digits to type on the other machine"
+          aria-label="Digits to type in the net"
           spellCheck={false}
         />
       ) : (
@@ -880,8 +924,8 @@ function AddDeviceSheet({
           className="sheet-name"
           autoFocus
           value={code}
-          placeholder="tectr-..."
-          aria-label="Pairing code"
+          placeholder="tectr:..."
+          aria-label="Join code"
           spellCheck={false}
           autoCorrect="off"
           autoCapitalize="off"
@@ -895,7 +939,7 @@ function AddDeviceSheet({
 export function Sheets({
   sheet,
   workspaces,
-  pairingRequests,
+  joinRequests,
   onClose,
   onDone,
   onCloning,
@@ -905,8 +949,8 @@ export function Sheets({
   sheet: SheetRequest;
   /** What the sheet's device already has. */
   workspaces: Workspace[];
-  /** The machines waiting on the sheet's device to type their digits. */
-  pairingRequests: PairingRequest[];
+  /** The devices waiting on the sheet's device for their digits to be typed. */
+  joinRequests: JoinRequest[];
   onClose: () => void;
   onDone: (output: CommandOutput) => void;
   /** A clone started from the workspace sheet, which closes straight away. */
@@ -938,18 +982,15 @@ export function Sheets({
       return <ArchiveSheet sheet={sheet} onClose={onClose} onDone={onDone} />;
     case "move":
       return <MoveSheet sheet={sheet} onClose={onClose} onDone={onDone} />;
-    case "pairing":
-      return (
-        <PairingSheet
-          sheet={sheet}
-          requests={pairingRequests}
-          onClose={onClose}
-          onDone={onDone}
-        />
-      );
     case "add_device":
-      return <AddDeviceSheet onClose={onClose} onDone={onDone} />;
+      return (
+        <AddDeviceSheet sheet={sheet} requests={joinRequests} onClose={onClose} onDone={onDone} />
+      );
+    case "join_net":
+      return <JoinNetSheet sheet={sheet} onClose={onClose} onDone={onDone} />;
     case "confirm":
       return <ConfirmSheet sheet={sheet} onClose={onClose} onDone={onDone} />;
+    case "confirm_action":
+      return <ConfirmActionSheet sheet={sheet} onClose={onClose} onDone={onDone} />;
   }
 }

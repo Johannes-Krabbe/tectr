@@ -1,28 +1,32 @@
 import { AppearanceSettings } from "./AppearanceSettings";
 import { DevicesSettings } from "./DevicesSettings";
-import type { Device } from "./engine";
+import type { Device, NetMember, NetView } from "./engine";
 import { useSettings } from "./keybinds";
 import { KeybindSettings } from "./KeybindSettings";
 import { appSections, sectionOf } from "./settingsNav";
 import { SettingsGroupBox, SettingsLayout, type SettingsNav } from "./ui/SettingsPage";
 
 /** This app's settings. Most sections are a page of rows from the settings crate, sorted by
- * what they're about. Keybinds and devices have screens of their own. */
+ * what they're about. Keybinds and nets have screens of their own. */
 export function AppSettings({
   section: shown,
   nav,
   devices,
+  nets,
+  onCreateNet,
+  onJoinNet,
   onAddDevice,
-  onPair,
-  onForget,
+  onRemove,
   onOpenDevice,
 }: {
   section: string;
   nav: SettingsNav;
   devices: Device[];
-  onAddDevice: () => void;
-  onPair: (() => void) | undefined;
-  onForget: (device: Device) => void;
+  nets: NetView[];
+  onCreateNet: (() => void) | undefined;
+  onJoinNet: (() => void) | undefined;
+  onAddDevice: (net: NetView) => (() => void) | undefined;
+  onRemove: (net: NetView, member: NetMember) => void;
   onOpenDevice: (device: Device) => void;
 }) {
   const settings = useSettings();
@@ -35,9 +39,11 @@ export function AppSettings({
       ) : section === "devices" ? (
         <DevicesSettings
           devices={devices}
+          nets={nets}
+          onCreateNet={onCreateNet}
+          onJoinNet={onJoinNet}
           onAddDevice={onAddDevice}
-          onPair={onPair}
-          onForget={onForget}
+          onRemove={onRemove}
           onOpen={onOpenDevice}
         />
       ) : (

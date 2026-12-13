@@ -110,6 +110,9 @@ export function connectionProblem(device: Device): string | undefined {
   const { connection } = device;
   if (connection.state === "offline") return connection.reason;
   if (connection.state === "asleep") return "It's asleep, and shows up again once it wakes";
+  if (connection.state === "not_on_tailnet") {
+    return `This machine isn't on its tailnet, ${connection.tailnet}. Switch to it in Tailscale`;
+  }
   if (connection.state === "incompatible") {
     return `The daemon speaks protocol ${connection.daemon_min} to ${connection.daemon_max}, which this app doesn't`;
   }
@@ -145,6 +148,8 @@ export function deviceStatus(device: Device, now: number): { text: string; alert
       return { text: device.last_seen_ms ? `Offline, ${ago(device.last_seen_ms)}` : "Offline" };
     case "asleep":
       return { text: device.last_seen_ms ? `Asleep, ${ago(device.last_seen_ms)}` : "Asleep" };
+    case "not_on_tailnet":
+      return { text: "On another tailnet" };
   }
 }
 
@@ -169,6 +174,8 @@ export function deviceNotice(device: Device, waiting: boolean): DeviceNotice | n
       return { text: `${name} is offline`, detail, reconnect: true };
     case "asleep":
       return { text: `${name} is asleep`, detail, reconnect: true };
+    case "not_on_tailnet":
+      return { text: `${name} is on another tailnet`, detail, reconnect: true };
     case "incompatible":
       return { text: `${name} needs an update`, detail, reconnect: true };
     case "online":

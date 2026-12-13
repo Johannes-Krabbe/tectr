@@ -1,165 +1,257 @@
-//! Connections from clients on other machines, over iroh. A paired client gets the same
-//! websocket protocol as loopback, on one QUIC stream. Any other key may only ask to pair,
-//! and only while a code is out.
+//! Connections from the net's members on other machines, inside the tailnet. The daemon
+//! listens on its Tailscale addresses only while it's in a net, and only takes connections
+//! from Tailscale addresses. Each one is mutual TLS, then the entries, then the same
+//! websocket protocol as loopback. A key that isn't a member may only ask to join, and
+//! only while a code is out.
 
-use std::pin::Pin;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
-use iroh::endpoint::{Connection, Incoming, presets};
-use iroh::{Endpoint, EndpointId, SecretKey};
-use protocol::{CLOSE_ASLEEP, PAIRING_ALPN, PairRequest, PairResponse, REMOTE_ALPN};
+use anyhow::{Context, Result};
+use net::client::DialError;
+use net::tls::{self, Accepted};
+use net::wire::{self, Answer, JoinAnswer, JoinRequest, MAX_MESSAGE, Offer, Refusal};
+use net::{Address, Net, PublicKey, SecretKey};
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
-use crate::core::{Core, PAIRING_WAIT};
+use crate::core::{Core, JOIN_WAIT};
+use crate::tailscale::is_tailscale_ip;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// A pairing request is a secret and a name, so anything longer isn't one.
-const MAX_PAIR_REQUEST: usize = 4096;
+/// A join request is a secret, a name and an address, so anything longer isn't one.
+const MAX_JOIN_REQUEST: usize = 4096;
+/// How often Tailscale is asked where this machine is. Its addresses rarely change, and a
+/// change of network keeps them.
+const POLL: Duration = Duration::from_secs(15);
+/// How long a sync with one member may take.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a starting daemon waits to hear from other members before it lets clients in.
+const STARTUP_SYNC: Duration = Duration::from_secs(5);
 
-/// QUIC close codes, so a refused client can tell why.
-const CLOSE_DONE: u32 = 0;
-const CLOSE_NOT_PAIRED: u32 = 1;
-
-/// How the daemon reaches the network for remote clients.
-#[derive(Debug, Clone, Default)]
-pub enum Network {
-    /// n0's public relays and address lookup, so clients find this daemon by its key alone.
-    #[default]
-    Public,
-    /// Loopback only, with no relay or lookup, for tests. Clients need the address from
-    /// [`crate::Daemon::remote_addr`].
-    Local,
+/// Listens for members for as long as the daemon runs. In loopback mode, for tests, it takes
+/// `loopback`, a listener already bound so the port is known from the start.
+pub(crate) async fn run(core: Arc<Core>, loopback: Option<TcpListener>) {
+    // Hearing about a removal before letting anyone in narrows the window for a removed
+    // member to get in.
+    if let Some((net, key)) = core.net_snapshot() {
+        let _ = tokio::time::timeout(STARTUP_SYNC, sync_all(&core, &net, &key)).await;
+    }
+    let _loopback = loopback.map(|listener| {
+        let core = core.clone();
+        AbortOnDrop(tokio::spawn(accept_loop(core, listener, false)))
+    });
+    let mut listeners: Option<Listeners> = None;
+    loop {
+        let changed = core.net_changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        update(&core, &mut listeners).await;
+        tokio::select! {
+            () = tokio::time::sleep(POLL) => {}
+            () = changed => {}
+        }
+    }
 }
 
-pub(crate) async fn bind(network: &Network, key: SecretKey) -> Result<Endpoint> {
-    let builder = match network {
-        Network::Public => Endpoint::builder(presets::N0),
-        Network::Local => Endpoint::builder(presets::Minimal)
-            .clear_ip_transports()
-            .bind_addr("127.0.0.1:0")
-            .context("invalid loopback address")?,
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The listeners on this machine's Tailscale addresses. Dropping them ends their
+/// connections too.
+struct Listeners {
+    ips: Vec<IpAddr>,
+    _tasks: JoinSet<()>,
+}
+
+/// Listens where Tailscale says this machine is, and nowhere while it's in no net or
+/// Tailscale is off.
+async fn update(core: &Arc<Core>, listeners: &mut Option<Listeners>) {
+    let Some((net, _)) = core.net_snapshot() else {
+        *listeners = None;
+        return;
     };
-    builder
-        .secret_key(key)
-        .alpns(vec![REMOTE_ALPN.to_vec(), PAIRING_ALPN.to_vec()])
-        .bind()
-        .await
-        .context("couldn't start listening for remote clients")
+    let status = match core.tailnet.status().await {
+        Ok(status) => status,
+        Err(problem) => {
+            *listeners = None;
+            core.set_net_problem(Some(problem));
+            return;
+        }
+    };
+    if status.domain != net.domain() {
+        *listeners = None;
+        core.set_net_problem(Some(format!(
+            "this machine is on the tailnet {}, and its net is on {}",
+            status.domain,
+            net.domain()
+        )));
+        return;
+    }
+    let port = core.tailnet_port;
+    if !core.tailnet.is_loopback() && listeners.as_ref().map(|l| &l.ips) != Some(&status.ips) {
+        *listeners = None;
+        let mut tasks = JoinSet::new();
+        let mut failure = None;
+        for ip in &status.ips {
+            match TcpListener::bind((*ip, port)).await {
+                Ok(listener) => {
+                    tasks.spawn(accept_loop(core.clone(), listener, true));
+                }
+                Err(error) => failure = Some(format!("couldn't listen on {ip}: {error}")),
+            }
+        }
+        if let (true, Some(failure)) = (tasks.is_empty(), failure) {
+            core.set_net_problem(Some(failure));
+            return;
+        }
+        tracing::info!(ips = ?status.ips, port, "listening for the net's members");
+        *listeners = Some(Listeners {
+            ips: status.ips.clone(),
+            _tasks: tasks,
+        });
+    }
+    core.publish_address(Address {
+        host: status.host,
+        port,
+    });
+    core.set_net_problem(None);
 }
 
-/// Runs until the endpoint closes, which also ends every connection. It's boxed because a
-/// connection can start a pairing, which is what starts this loop, and the compiler can't
-/// work out that cycle's type by itself.
-pub(crate) fn accept_loop(
-    core: Arc<Core>,
-    endpoint: Endpoint,
-) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-    Box::pin(run_accept_loop(core, endpoint))
-}
-
-async fn run_accept_loop(core: Arc<Core>, endpoint: Endpoint) {
+async fn accept_loop(core: Arc<Core>, listener: TcpListener, tailnet_only: bool) {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
-            incoming = endpoint.accept() => {
-                let Some(incoming) = incoming else { return };
-                let core = core.clone();
-                connections.spawn(async move {
-                    if let Err(error) = handle(core, incoming).await {
-                        tracing::debug!("remote connection ended: {error:#}");
+            accepted = listener.accept() => match accepted {
+                Ok((stream, peer)) => {
+                    // Anything else got here some other way than through the tailnet.
+                    if tailnet_only && !is_tailscale_ip(peer.ip()) {
+                        tracing::warn!(%peer, "refused a connection from outside the tailnet");
+                        continue;
                     }
-                });
-            }
+                    let core = core.clone();
+                    connections.spawn(async move {
+                        if let Err(error) = handle(core, stream).await {
+                            tracing::debug!(%peer, "member connection ended: {error:#}");
+                        }
+                    });
+                }
+                Err(error) => tracing::warn!("failed to accept a connection: {error}"),
+            },
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
         }
     }
 }
 
-async fn handle(core: Arc<Core>, incoming: Incoming) -> Result<()> {
-    let connection = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming.accept()?)
+async fn handle(core: Arc<Core>, tcp: TcpStream) -> Result<()> {
+    // In no net, there's nothing to prove, so nothing is read.
+    let Some((_, key)) = core.net_snapshot() else {
+        return Ok(());
+    };
+    let _ = tcp.set_nodelay(true);
+    let accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, tls::accept(&tls::acceptor(&key), tcp))
         .await
         .context("no handshake in time")??;
-    let peer = connection.remote_id();
-    if connection.alpn() == REMOTE_ALPN {
-        if !core.is_paired(&peer) {
-            connection.close(CLOSE_NOT_PAIRED.into(), b"not paired with this device");
-            return Ok(());
-        }
-        if in_dark_wake().await {
-            tracing::debug!(peer = %peer.fmt_short(), "refused a remote client while asleep");
-            connection.close(CLOSE_ASLEEP.into(), b"the device is asleep");
-            return Ok(());
-        }
-        tracing::debug!(peer = %peer.fmt_short(), "remote client connected");
-        let result = serve(core.clone(), &connection, peer).await;
-        if core.is_paired(&peer) {
-            connection.close(CLOSE_DONE.into(), b"");
-        } else {
-            connection.close(CLOSE_NOT_PAIRED.into(), b"not paired with this device");
-        }
-        result
-    } else if connection.alpn() == PAIRING_ALPN {
-        pair(&core, &connection, peer).await
+    if accepted.join {
+        join(&core, accepted).await
     } else {
-        bail!("unexpected protocol");
+        member(core, accepted).await
     }
 }
 
-async fn serve(core: Arc<Core>, connection: &Connection, peer: EndpointId) -> Result<()> {
-    let (send, recv) = tokio::time::timeout(HANDSHAKE_TIMEOUT, connection.accept_bi())
-        .await
-        .context("no stream in time")??;
-    crate::server::serve_remote(core, tokio::io::join(recv, send), peer.to_string()).await
+async fn refuse(stream: &mut (impl tokio::io::AsyncWrite + Unpin), refusal: Refusal) -> Result<()> {
+    wire::write(stream, &Answer::Refused { refusal }).await?;
+    let _ = stream.shutdown().await;
+    Ok(())
 }
 
-async fn pair(core: &Core, connection: &Connection, peer: EndpointId) -> Result<()> {
-    // Nothing to check a secret against, so there's no reason to read one.
-    if !core.pairing_open() {
-        connection.close(
-            CLOSE_NOT_PAIRED.into(),
-            b"this device isn't pairing right now",
-        );
+async fn member(core: Arc<Core>, accepted: Accepted<TcpStream>) -> Result<()> {
+    let Accepted {
+        mut stream, peer, ..
+    } = accepted;
+    let offer: Offer =
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, wire::read(&mut stream, MAX_MESSAGE))
+            .await
+            .context("no entries in time")??;
+    let Some((net, _)) = core.net_snapshot() else {
+        return refuse(&mut stream, Refusal::NotMember).await;
+    };
+    if offer.net != net.id() {
+        return refuse(&mut stream, Refusal::OtherNet).await;
+    }
+    // A device this daemon missed being added brings the entry that added it. Nobody else
+    // gets to add anything.
+    let member = core.admit(&peer, offer.entries.clone());
+    let Some((net, _)) = core
+        .net_snapshot()
+        .filter(|(net, _)| member && net.is_member(&peer))
+    else {
+        tracing::debug!(peer = %peer.short(), "refused a device that isn't a member");
+        return refuse(&mut stream, Refusal::NotMember).await;
+    };
+    if !offer.sync_only && in_dark_wake().await {
+        tracing::debug!(peer = %peer.short(), "refused a member while asleep");
+        return refuse(&mut stream, Refusal::Asleep).await;
+    }
+    let entries = net.missing_from(&offer.entries);
+    wire::write(&mut stream, &Answer::Welcome { entries }).await?;
+    if offer.sync_only {
+        let _ = stream.shutdown().await;
         return Ok(());
     }
-    let (mut send, mut recv) = tokio::time::timeout(HANDSHAKE_TIMEOUT, connection.accept_bi())
-        .await
-        .context("no stream in time")??;
-    let request = tokio::time::timeout(HANDSHAKE_TIMEOUT, recv.read_to_end(MAX_PAIR_REQUEST))
-        .await
-        .context("no pairing request in time")??;
-    let wait = match serde_json::from_slice::<PairRequest>(&request) {
-        Ok(request) => core.request_pairing(&peer, &request),
-        Err(_) => Err(PairResponse::Refused {
-            reason: "that wasn't a pairing request".to_owned(),
-        }),
-    };
-    let response = match wait {
+    tracing::debug!(peer = %peer.short(), "member connected");
+    crate::server::serve_remote(core, stream, peer.to_string()).await
+}
+
+async fn join(core: &Arc<Core>, accepted: Accepted<TcpStream>) -> Result<()> {
+    let Accepted {
+        mut stream, peer, ..
+    } = accepted;
+    // Nothing to check a secret against, so there's no reason to read one.
+    if !core.adding_open() {
+        let refused = JoinAnswer::Refused {
+            refusal: Refusal::NotJoining,
+        };
+        wire::write(&mut stream, &refused).await?;
+        let _ = stream.shutdown().await;
+        return Ok(());
+    }
+    let request: JoinRequest =
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, wire::read(&mut stream, MAX_JOIN_REQUEST))
+            .await
+            .context("no join request in time")??;
+    let answer = match core.request_join(peer, &request) {
         Err(refused) => refused,
         Ok(wait) => {
-            // However this ends, the client is no longer waiting.
+            // However this ends, the device is no longer waiting.
             let _waiting = StopWaiting(core, wait.id);
-            let confirm = PairResponse::Confirm {
+            let confirm = JoinAnswer::Confirm {
                 digits: wait.digits,
-                machine: wait.machine,
+                name: wait.name,
             };
-            write_line(&mut send, &confirm).await?;
+            wire::write(&mut stream, &confirm).await?;
             tokio::select! {
-                answer = wait.answer => answer.unwrap_or_else(|_| PairResponse::Refused {
-                    reason: "the device stopped pairing".to_owned(),
+                answer = wait.answer => answer.unwrap_or_else(|_| JoinAnswer::Refused {
+                    refusal: Refusal::Other { message: "the net stopped adding devices".to_owned() },
                 }),
-                _ = connection.closed() => return Ok(()),
-                () = tokio::time::sleep(PAIRING_WAIT) => PairResponse::Refused {
-                    reason: "nobody typed the digits on the device in time".to_owned(),
+                () = net::client::closed(&mut stream) => return Ok(()),
+                () = tokio::time::sleep(JOIN_WAIT) => JoinAnswer::Refused {
+                    refusal: Refusal::Other {
+                        message: "nobody typed the digits in time".to_owned(),
+                    },
                 },
             }
         }
     };
-    write_line(&mut send, &response).await?;
-    send.finish()?;
-    // Closing now could drop the answer, so the client closes once it has read it.
-    let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, connection.closed()).await;
+    wire::write(&mut stream, &answer).await?;
+    let _ = stream.shutdown().await;
     Ok(())
 }
 
@@ -171,11 +263,57 @@ impl Drop for StopWaiting<'_> {
     }
 }
 
-async fn write_line(send: &mut iroh::endpoint::SendStream, response: &PairResponse) -> Result<()> {
-    let mut line = serde_json::to_vec(response)?;
-    line.push(b'\n');
-    send.write_all(&line).await?;
-    Ok(())
+/// Swaps entries with every other member daemon it can reach, all at once.
+pub(crate) async fn sync_all(core: &Arc<Core>, net: &Net, key: &SecretKey) {
+    sync_with_members(core, net, key, &net.members().members).await;
+}
+
+/// Swaps entries with each of `members` that has a daemon, other than this one.
+pub(crate) async fn sync_with_members(
+    core: &Arc<Core>,
+    net: &Net,
+    key: &SecretKey,
+    members: &[net::Member],
+) {
+    let offer = Offer {
+        net: net.id(),
+        entries: net.entries().cloned().collect(),
+        sync_only: true,
+    };
+    let mut syncs = JoinSet::new();
+    for member in members {
+        let Some(address) = member.address.clone() else {
+            continue;
+        };
+        if member.key == key.public() {
+            continue;
+        }
+        let (key, offer, daemon) = (key.clone(), offer.clone(), member.key);
+        syncs.spawn(async move { (daemon, sync_with(&address, &key, daemon, &offer).await) });
+    }
+    while let Some(Ok((daemon, result))) = syncs.join_next().await {
+        match result {
+            // A daemon removed meanwhile only hears of it, and has nothing to add.
+            Ok(entries) => {
+                core.admit(&daemon, entries);
+            }
+            Err(error) => tracing::debug!(member = %daemon.short(), "couldn't sync: {error}"),
+        }
+    }
+}
+
+async fn sync_with(
+    address: &Address,
+    key: &SecretKey,
+    daemon: PublicKey,
+    offer: &Offer,
+) -> Result<Vec<net::SignedEntry>, DialError> {
+    let open = net::client::open_member(address, key, daemon, offer);
+    let (mut stream, entries) = tokio::time::timeout(SYNC_TIMEOUT, open)
+        .await
+        .map_err(|_| DialError::Unreachable("the device didn't answer in time".to_owned()))??;
+    let _ = stream.shutdown().await;
+    Ok(entries)
 }
 
 /// Whether this machine is only briefly awake. A sleeping Mac wakes every few minutes for

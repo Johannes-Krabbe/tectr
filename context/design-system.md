@@ -59,7 +59,7 @@ How glass looks over near-black and over our light surfaces is untested. HTML ca
 
 ## iOS layout
 
-The phone and iPad app does nearly everything the desktop does. (Settled) What it leaves out is on purpose: pairing another machine starts on that machine, because `start_pairing` refuses remote clients, and keybinds and vim keys wait for an iPad with a keyboard.
+The phone and iPad app does nearly everything the desktop does. (Settled) What it leaves out is on purpose: keybinds and vim keys wait for an iPad with a keyboard. It joins nets and adds devices to them like any member.
 
 | Decision | Status | Why |
 |---|---|---|

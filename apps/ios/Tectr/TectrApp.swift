@@ -16,7 +16,7 @@ struct TectrApp: App {
     private let failure: String?
 
     init() {
-        // The key and the paired devices are this phone's alone, so they stay out of backups.
+        // The keys and the nets are this phone's alone, so they stay out of backups.
         var folder = URL.applicationSupportDirectory.appending(path: "tectr", directoryHint: .isDirectory)
         do {
             let engine = try Engine(folder: folder, clientName: "tectr-ios")

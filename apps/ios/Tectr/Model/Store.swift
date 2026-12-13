@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Network
 import Observation
 import SwiftUI
 import TectrCore
@@ -11,6 +12,7 @@ import TectrDesign
 @MainActor @Observable
 final class Store {
     private(set) var devices: [Device] = []
+    private(set) var nets: [Net] = []
     private(set) var workspaces: [Workspace] = []
     private(set) var requests: [Request] = []
     private(set) var archived: [ArchivedTopic] = []
@@ -51,11 +53,33 @@ final class Store {
             Task { @MainActor in self?.changed(devices: devices) }
         }
         changed(devices: true)
+        // Switching networks, or tailnets in the Tailscale app, can put another net's daemons
+        // in reach, so each change tries every device now. The first report is how things
+        // already are.
+        let reported = Reported()
+        network.pathUpdateHandler = { [weak self] _ in
+            guard reported.again() else { return }
+            Task { @MainActor in self?.reconnect() }
+        }
+        network.start(queue: DispatchQueue(label: "tectr.network"))
+    }
+
+    @ObservationIgnored private let network = NWPathMonitor()
+
+    /// Whether the network has been reported before. Only the monitor's queue touches it.
+    private final class Reported: @unchecked Sendable {
+        private var before = false
+
+        func again() -> Bool {
+            defer { before = true }
+            return before
+        }
     }
 
     /// Fixed state, for previews.
     init(
         devices: [Device],
+        nets: [Net] = [],
         workspaces: [Workspace],
         requests: [Request],
         archived: [ArchivedTopic],
@@ -68,6 +92,7 @@ final class Store {
         engine = nil
         themes = Self.loadThemes()
         self.devices = devices
+        self.nets = nets
         self.workspaces = workspaces
         self.requests = requests
         self.archived = archived
@@ -84,6 +109,8 @@ final class Store {
         guard let engine else { return }
         if changed {
             raw = engine.devices()
+            let nets = engine.nets().map(Self.net)
+            if self.nets != nets { self.nets = nets }
             rebuild()
         }
         // By key, and changed in place: holding a copy of a fold while appending to it would
@@ -127,7 +154,7 @@ final class Store {
             devices.append(Device(
                 id: wire.url,
                 machineID: state?.machine.id,
-                name: state?.machine.name ?? Self.placeholderName(wire.url),
+                name: state?.machine.name ?? placeholderName(wire.url),
                 online: wire.connection.isOnline,
                 problem: Self.problem(wire.connection),
                 lastSeen: wire.lastSeenMs.map(ago),
@@ -136,9 +163,8 @@ final class Store {
                 awakeUntil: state?.awakeUntilMs.map { Date(timeIntervalSince1970: Double($0) / 1000) },
                 providers: state?.providers.map(Provider.init) ?? [],
                 mcpServers: state?.mcpServers.map(McpServer.init) ?? [],
-                pairedClients: state?.pairedClients.map {
-                    PairedClient(id: $0.key, name: $0.name, paired: ago($0.pairedAtMs))
-                } ?? []
+                netID: wire.net,
+                joinRequests: state?.joinRequests.map(\.name) ?? []
             ))
             guard let state else { continue }
             for workspace in state.workspaces {
@@ -192,9 +218,29 @@ final class Store {
         )
     }
 
-    private static func placeholderName(_ url: String) -> String {
-        guard url.hasPrefix("iroh://") else { return url }
-        return "Device \(url.dropFirst("iroh://".count).prefix(8))"
+    /// A member daemon goes by the name its net gives it until it has connected once.
+    private func placeholderName(_ url: String) -> String {
+        guard url.hasPrefix(Self.memberScheme) else { return url }
+        let key = String(url.dropFirst(Self.memberScheme.count))
+        let member = nets.lazy.flatMap(\.members).first { $0.id == key }
+        return member?.name ?? "Device \(key.prefix(8))"
+    }
+
+    private static let memberScheme = "net://"
+
+    private static func net(_ view: Wire.NetView) -> Net {
+        Net(
+            id: view.id,
+            domain: view.domain,
+            members: view.members.map { member in
+                NetMember(
+                    id: member.key,
+                    name: member.name,
+                    deviceID: member.address == nil ? nil : memberScheme + member.key,
+                    isThisPhone: member.key == view.key
+                )
+            }
+        )
     }
 
     private static func problem(_ connection: Wire.Connection) -> String? {
@@ -203,6 +249,7 @@ final class Store {
         case .online(let stalled): stalled ? "Not responding" : nil
         case .offline(let reason): reason
         case .asleep: "It's asleep, and shows up again once it wakes"
+        case .notOnTailnet(let tailnet): "This phone isn't on its tailnet, \(tailnet). Switch to it in Tailscale"
         case .incompatible(let min, let max): "It speaks protocol \(min) to \(max), which this app doesn't"
         case .unknown: nil
         }
@@ -719,33 +766,67 @@ final class Store {
         return "\(added.count) added, \(removed.count) removed"
     }
 
-    func forget(_ clientID: PairedClient.ID, on deviceID: Device.ID) {
-        fire(device(deviceID)?.machineID, .removePairedClient(key: clientID))
-    }
+    // MARK: Nets
 
-    /// Asks the daemon a code names to pair. Throws with a message to show.
-    func pair(code: String) async throws -> PendingPairing? {
+    /// Asks the daemon a code names to let this phone into its net. Throws with a message to
+    /// show.
+    func join(code: String) async throws -> PendingJoin? {
         guard let engine else { return nil }
-        return try await engine.pair(code: code, name: UIDevice.current.name)
+        return try await engine.join(code: code, name: UIDevice.current.name)
     }
 
-    /// Waits for the digits to be typed on the device, then keeps it. Throws with a message
-    /// to show.
-    func finishPairing(_ pairing: PendingPairing) async throws {
+    /// Waits for the digits to be typed in the net, then keeps it. Throws with a message to
+    /// show.
+    func finishJoin(_ join: PendingJoin) async throws {
         guard let engine else { return }
-        try await engine.finishPairing(pairing)
+        _ = try await engine.finishJoin(join)
         changed(devices: true)
     }
 
-    /// Stops reaching a device, taking this phone off its allowed list first while it can.
-    func forget(device deviceID: Device.ID) async {
+    /// Takes this phone out of the net, telling the net while it can, and forgets it.
+    func leave(_ netID: Net.ID) async {
         guard let engine else { return }
         do {
-            try await engine.forget(url: deviceID)
+            try await engine.leave(netID)
         } catch {
             report(error.localizedDescription)
         }
         changed(devices: true)
+    }
+
+    func remove(_ memberID: NetMember.ID, from netID: Net.ID) async {
+        guard let engine else { return }
+        do {
+            try await engine.removeMember(memberID, from: netID)
+        } catch {
+            report(error.localizedDescription)
+        }
+    }
+
+    /// A code from one of the net's daemons that's online, and the device showing it.
+    func startAddingDevice(to netID: Net.ID) async -> (deviceID: Device.ID, code: String, expires: Date)? {
+        guard let engine else { return nil }
+        guard let machine = engine.onlineMember(of: netID),
+              let deviceID = devices.first(where: { $0.machineID == machine })?.id else {
+            report("None of the net's devices is online")
+            return nil
+        }
+        guard case .joinCode(let code, let expiresAtMs) = await send(machine, .startAddingDevice) else { return nil }
+        return (deviceID, code, Date(timeIntervalSince1970: Double(expiresAtMs) / 1000))
+    }
+
+    /// The name of the device the digits let in, once it's in.
+    func confirmDevice(digits: String, on deviceID: Device.ID) async -> String? {
+        guard case .deviceAdded(let name) = await send(device(deviceID)?.machineID, .confirmDevice(digits: digits)) else {
+            return nil
+        }
+        return name
+    }
+
+    /// Stops the code from working, and turns away the devices still waiting.
+    func stopAddingDevice(on deviceID: Device.ID) {
+        guard let machine = device(deviceID)?.machineID, let engine else { return }
+        Task { _ = try? await engine.request(machine, .stopAddingDevice) }
     }
 
     // MARK: Themes

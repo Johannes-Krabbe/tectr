@@ -33,10 +33,5 @@ uniffi.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 
-# iroh's network interface crate, netdev, uses `in6_ifreq` on iOS, which libc 0.2.190 made
-# macOS only. Lift this once a netdev release builds for iOS against the newest libc.
-[target.'cfg(target_os = "ios")'.dependencies]
-libc = "=0.2.189"
-
 [lints]
 workspace = true

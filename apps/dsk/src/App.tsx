@@ -12,12 +12,16 @@ import {
   type PromptImage,
   type Provider,
   type Question,
-  forgetDevice,
+  leaveNet,
+  type NetMember,
+  type NetView,
   reconnect,
+  removeMember,
   request,
   type Session,
   type Topic,
   useDevices,
+  useNets,
   useWaiting,
   type Workspace,
 } from "./engine";
@@ -157,6 +161,7 @@ const isActive = (session: Session) =>
 
 export function App() {
   const devices = useDevices();
+  const nets = useNets();
   // Rendering again when the settings change is what updates every key shown below.
   const settings = useSettings();
   // What exists comes from the daemon, so every client sees the same. What this client is
@@ -375,16 +380,24 @@ export function App() {
     setSheet({ kind: "workspace", machineId: id, deviceName: name, local: isLoopback(device.url) });
   };
 
-  // Pairing starts on the device itself, which is the one reached over loopback.
+  // This machine's daemon, reached over loopback. It's in one net at most, which its clients
+  // share.
   const localDevice = devices.find((d) => isLoopback(d.url) && isOnline(d));
+  const localState = localDevice?.state;
 
-  const pairWith = async (device: Device) => {
+  /** A daemon of the net that's online, this machine's first, to show a code or sign a change. */
+  const onlineIn = (net: NetView): Device | undefined =>
+    net.machine && localDevice
+      ? localDevice
+      : devices.find((d) => d.net === net.id && isOnline(d) && d.state !== null);
+
+  const addDeviceTo = async (device: Device) => {
     if (!device.state || !isOnline(device)) return;
     const { id, name } = device.state.machine;
-    const output = await request(id, { command: "start_pairing" });
-    if (output.output !== "pairing") return;
+    const output = await request(id, { command: "start_adding_device" });
+    if (output.output !== "join_code") return;
     setSheet({
-      kind: "pairing",
+      kind: "add_device",
       machineId: id,
       deviceName: name,
       code: output.code,
@@ -392,9 +405,40 @@ export function App() {
     });
   };
 
-  const forget = async (device: Device) => {
-    if (device === settingsDevice) closeSettings();
-    await forgetDevice(device.url);
+  const removeFromNet = (net: NetView, member: NetMember) => {
+    const self = member.key === net.key;
+    const daemon = onlineIn(net);
+    const where = self ? "Leave the net" : `Remove ${member.name} from the net`;
+    const hint = self
+      ? "This device stops reaching the net's daemons, and comes back only by joining again."
+      : "It's disconnected, and comes back only by joining again.";
+    // A net this app joined by itself is left here, telling the net if it can.
+    if (self && !net.machine) {
+      setSheet({ kind: "confirm_action", where, hint, action: "Leave", run: () => leaveNet(net.id) });
+      return;
+    }
+    if (net.machine && localDevice?.state) {
+      setSheet({
+        kind: "confirm",
+        machineId: localDevice.state.machine.id,
+        where,
+        hint,
+        action: self ? "Leave" : "Remove",
+        command: { command: "remove_net_member", key: member.key },
+      });
+      return;
+    }
+    if (!daemon) {
+      setError("None of the net's devices is online");
+      return;
+    }
+    setSheet({
+      kind: "confirm_action",
+      where,
+      hint,
+      action: "Remove",
+      run: () => removeMember(net.id, member.key),
+    });
   };
 
   const openSettings = (machineId: string, section?: string) => {
@@ -1006,9 +1050,22 @@ export function App() {
           section={view.section}
           nav={settingsNav}
           devices={devices}
-          onAddDevice={() => setSheet({ kind: "add_device" })}
-          onPair={localDevice && (() => void pairWith(localDevice).catch(reportFailure))}
-          onForget={(device) => void forget(device).catch(reportFailure)}
+          nets={nets}
+          onCreateNet={
+            localState && !localState.net
+              ? () => void request(localState.machine.id, { command: "create_net" }).catch(reportFailure)
+              : undefined
+          }
+          onJoinNet={
+            localState?.net
+              ? undefined
+              : () => setSheet({ kind: "join_net", machineId: localState?.machine.id })
+          }
+          onAddDevice={(net) => {
+            const daemon = onlineIn(net);
+            return daemon && (() => void addDeviceTo(daemon).catch(reportFailure));
+          }}
+          onRemove={removeFromNet}
           onOpenDevice={(device) => device.state && openSettings(device.state.machine.id)}
         />
       ) : settingsDevice && view?.kind === "device_settings" ? (
@@ -1019,8 +1076,6 @@ export function App() {
           machineId={view.machineId}
           section={view.section}
           nav={settingsNav}
-          onPair={() => void pairWith(settingsDevice).catch(reportFailure)}
-          onForget={() => void forget(settingsDevice).catch(reportFailure)}
         />
       ) : (
         <main className="main">
@@ -1252,10 +1307,9 @@ export function App() {
               ? devices.find((d) => d.state?.machine.id === sheet.machineId)?.state?.workspaces
               : undefined) ?? []
           }
-          pairingRequests={
+          joinRequests={
             ("machineId" in sheet
-              ? devices.find((d) => d.state?.machine.id === sheet.machineId)?.state
-                  ?.pairing_requests
+              ? devices.find((d) => d.state?.machine.id === sheet.machineId)?.state?.join_requests
               : undefined) ?? []
           }
           onClose={() => setSheet(null)}

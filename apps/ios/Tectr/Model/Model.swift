@@ -24,7 +24,28 @@ struct Device: Identifiable, Hashable {
     var awakeUntil: Date?
     var providers: [Provider] = []
     var mcpServers: [McpServer] = []
-    var pairedClients: [PairedClient] = []
+    /// The net it's in, if any.
+    var netID: Net.ID?
+    /// The names of the devices waiting for their digits to be typed here.
+    var joinRequests: [String] = []
+}
+
+/// A set of devices that trust each other completely, inside one Tailscale tailnet. The phone
+/// reaches every daemon in each net it's in, while it's on that net's tailnet.
+struct Net: Identifiable, Hashable {
+    let id: String
+    /// The tailnet's MagicDNS domain, like `tail1234.ts.net`.
+    var domain: String
+    var members: [NetMember]
+}
+
+struct NetMember: Identifiable, Hashable {
+    /// Its key in the net.
+    let id: String
+    var name: String
+    /// Its daemon, for a device with one.
+    var deviceID: Device.ID?
+    var isThisPhone = false
 }
 
 struct Workspace: Identifiable, Hashable {
@@ -286,12 +307,6 @@ struct McpServer: Identifiable, Hashable {
     var logsIn: Bool { if case .http = transport { true } else { false } }
 
     func profile(_ id: Profile.ID?) -> Profile? { profiles.first { $0.id == id } }
-}
-
-struct PairedClient: Identifiable, Hashable {
-    let id: String
-    var name: String
-    var paired: String
 }
 
 struct Conversation: Identifiable, Hashable {

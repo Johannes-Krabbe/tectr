@@ -918,8 +918,8 @@ mod tests {
             settings: protocol::DeviceSettings::default(),
             awake_until_ms: None,
             mcp_servers: vec![],
-            paired_clients: vec![],
-            pairing_requests: vec![],
+            net: None,
+            join_requests: vec![],
             clones: vec![],
         };
         state.mcp_servers = vec![

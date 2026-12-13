@@ -1,10 +1,8 @@
 import { useEffect, useState } from "react";
 import {
-  clientKey,
   type Command,
   type Device,
   errorText,
-  type PairedClient,
   type Provider,
   type ProviderCandidate,
   type ProviderModel,
@@ -20,7 +18,6 @@ import {
   modelLabel,
   withKeepAwakeToggled,
 } from "./model";
-import { isLoopback } from "./pathInput";
 import { DEVICE_SECTIONS, sectionOf } from "./settingsNav";
 import { Icon } from "./ui/Icon";
 import { MenuButton } from "./ui/Menu";
@@ -61,17 +58,11 @@ export function DeviceSettings({
   machineId,
   section: shown,
   nav,
-  onPair,
-  onForget,
 }: {
   device: Device;
   machineId: string;
   section: string | undefined;
   nav: SettingsNav;
-  /** Shows a code that lets another machine in. */
-  onPair: () => void;
-  /** Stops this app reaching the device. */
-  onForget: () => void;
 }) {
   const section = sectionOf(DEVICE_SECTIONS, shown).id;
   return (
@@ -79,7 +70,6 @@ export function DeviceSettings({
       {section === "general" && <General device={device} />}
       {section === "providers" && <Providers device={device} />}
       {section === "mcp" && <McpSettings device={device} />}
-      {section === "pairing" && <Pairing device={device} onPair={onPair} onForget={onForget} />}
     </SettingsLayout>
   );
 }
@@ -378,83 +368,3 @@ function ProviderPicker({
   );
 }
 
-/** The machines that may connect to this device. Pairing starts only on the device itself, and
- * on another device this app's own row is how it stops reaching that device. */
-function Pairing({
-  device,
-  onPair,
-  onForget,
-}: {
-  device: Device;
-  onPair: () => void;
-  onForget: () => void;
-}) {
-  const state = device.state;
-  const online = isOnline(device);
-  const local = isLoopback(device.url);
-  const clients: PairedClient[] = state?.paired_clients ?? [];
-  const [error, setError] = useState<string | null>(null);
-  const [ownKey, setOwnKey] = useState<string | null>(null);
-  const isThisApp = (c: PairedClient) => c.key === ownKey;
-
-  useEffect(() => {
-    clientKey()
-      .then(setOwnKey)
-      .catch(() => setOwnKey(null));
-  }, []);
-
-  const remove = (target: PairedClient) => {
-    if (!state || !online) return;
-    if (isThisApp(target)) {
-      onForget();
-      return;
-    }
-    setError(null);
-    request(state.machine.id, { command: "remove_paired_client", key: target.key }).catch(
-      (reason) => setError(errorText(reason)),
-    );
-  };
-
-  return (
-    <SettingsPage error={error}>
-      {!online && <p className="settings-note">This device is offline</p>}
-      <SettingsGroupBox
-        title="Machines that can connect"
-        actions={
-          local && (
-            <button
-              className={`button ${clients.length === 0 ? "primary" : ""}`}
-              disabled={!online}
-              onClick={onPair}
-            >
-              Pair
-            </button>
-          )
-        }
-      >
-        {clients.length === 0 && <p className="settings-note">No machines paired</p>}
-        {clients.map((c) => (
-          <SettingRow
-            key={c.key}
-            label={isThisApp(c) ? `${c.name} (this app)` : c.name}
-            meta={<span className="meta">Paired {new Date(c.paired_at_ms).toLocaleDateString()}</span>}
-            quiet={
-              <button
-                className="button small"
-                disabled={!online}
-                title={
-                  isThisApp(c)
-                    ? "Stops this app reaching this device."
-                    : "Disconnects it, and it can only come back by pairing again."
-                }
-                onClick={() => remove(c)}
-              >
-                Remove
-              </button>
-            }
-          />
-        ))}
-      </SettingsGroupBox>
-    </SettingsPage>
-  );
-}

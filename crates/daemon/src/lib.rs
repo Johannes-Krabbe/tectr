@@ -1,7 +1,7 @@
 //! The tectr daemon. It runs on each machine, owns that machine's workspaces,
 //! topics, and sessions, and drives agents over ACP. Clients come and go over a
-//! loopback websocket, or over iroh from a paired machine, and always see the same
-//! event schema.
+//! loopback websocket, or from the other members of its net over its tailnet, and always
+//! see the same event schema.
 
 mod acp;
 mod agent_context;
@@ -23,6 +23,7 @@ mod server;
 #[cfg(unix)]
 pub mod shell_env;
 mod store;
+mod tailscale;
 mod tasks;
 mod terminal;
 mod updates;
@@ -37,9 +38,9 @@ pub use agents::{AgentLauncher, default_agents};
 use anyhow::{Context, Result};
 pub use awake::KeepAwakeCommand;
 pub use mcp::ConfigHome;
-use protocol::MachineId;
 use protocol::liveness::Liveness;
-pub use remote::Network;
+use protocol::{Channel, MachineId};
+pub use tailscale::Tailnet;
 pub use terminal::{LAUNCH_SHELL, Shell, launch_shell};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -56,7 +57,8 @@ pub struct Config {
     /// Where new worktrees go, in a folder per repo with one per branch inside.
     pub worktrees: PathBuf,
     /// The websocket only ever listens on loopback, because whoever can connect can
-    /// run agents here. Other machines come in over iroh, and only once paired.
+    /// run agents here. Other machines come in over the tailnet, and only as members of
+    /// this device's net.
     pub port: u16,
     pub agents: BTreeMap<String, AgentLauncher>,
     pub event_buffer: usize,
@@ -70,7 +72,9 @@ pub struct Config {
     /// The CLI for this daemon, which agents get on their PATH under the channel's name.
     /// Without it they're told only which session and topic they are.
     pub cli: Option<PathBuf>,
-    pub network: Network,
+    /// How this daemon finds its tailnet. Members reach it there on the channel's
+    /// [`Channel::tailnet_port`].
+    pub tailnet: Tailnet,
     /// How long a client may send nothing before its connection ends. Clients ping more
     /// often than this, so one that's this quiet has gone, or gave up on this daemon while
     /// it couldn't be reached.
@@ -89,7 +93,7 @@ impl Config {
             mcp_home: ConfigHome::from_env(),
             shell: Shell::login(),
             cli: None,
-            network: Network::default(),
+            tailnet: Tailnet::default(),
             client_silence: Liveness::default().daemon_limit(),
         }
     }
@@ -113,6 +117,16 @@ impl Daemon {
             .await
             .with_context(|| format!("failed to listen on 127.0.0.1:{}", config.port))?;
         let addr = listener.local_addr()?;
+        // Tests run several daemons on one machine, each with a loopback port of its own.
+        let (loopback, tailnet_port) = if let Tailnet::Loopback { port, .. } = config.tailnet {
+            let listener = TcpListener::bind(("127.0.0.1", port))
+                .await
+                .context("failed to listen for members on loopback")?;
+            let port = listener.local_addr()?.port();
+            (Some(listener), port)
+        } else {
+            (None, Channel::current().tailnet_port())
+        };
 
         if config
             .agents
@@ -142,18 +156,14 @@ impl Daemon {
                 config_home: config.mcp_home,
                 shell: config.shell,
                 agent_cli,
-                network: config.network,
+                tailnet: config.tailnet,
+                tailnet_port,
                 client_silence: config.client_silence,
                 worktrees: config.worktrees,
             },
         )?;
         let machine_id = core.machine().id;
-        if core.has_paired_clients()
-            && let Err(error) = core.ensure_remote().await
-        {
-            // Loopback clients can still work, and a pairing tries again.
-            tracing::error!("{error:#}");
-        }
+        core.start_remote(loopback);
         tokio::spawn(core.clone().refresh_providers());
         tokio::spawn(core.clone().refresh_branches(None));
         tokio::spawn(core.clone().collect_images());
@@ -179,11 +189,9 @@ impl Daemon {
         &self.machine_id
     }
 
-    /// Where remote clients reach this daemon, once it listens for them. The key is
-    /// all a client needs on the public network. Tests on [`Network::Local`] also need
-    /// the addresses.
-    pub fn remote_addr(&self) -> Option<iroh::EndpointAddr> {
-        self.core.remote_addr()
+    /// The file holding this device's key in its net, which clients on this machine read.
+    pub fn net_key_path(&self) -> PathBuf {
+        net_key_path(self.core.data_dir())
     }
 
     /// Closes all connections and stops all agents.
@@ -219,4 +227,10 @@ fn machine_name() -> String {
 
 pub(crate) fn new_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// Where a daemon with `data_dir` keeps its key in its net, which clients on the same
+/// machine read to prove the same key.
+pub fn net_key_path(data_dir: &std::path::Path) -> PathBuf {
+    core::net_key_path(data_dir)
 }

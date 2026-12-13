@@ -10,34 +10,37 @@
 //! connection, so a command never sits on a dead one. See [`protocol::liveness`].
 //!
 //! A daemon's URL says how to reach it: `ws://` for one on this machine, and
-//! `iroh://<key>` for a paired one on another machine. Both carry the same protocol.
+//! `net://<key>` for a member of one of this client's nets, which it reaches over the
+//! tailnet with mutual TLS. Both carry the same protocol. See [`nets`].
 //!
 //! Not here yet: the disk cache of last known state, per-frame batching of
 //! updates (the desktop app does its own for now), and the `suspend()`/`resume()`
 //! calls for iOS.
 
 mod client_store;
+pub mod nets;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub use client_store::{ClientStore, this_machine_name};
+pub use client_store::{ClientStore, machine_key_path, this_machine_name};
 use futures_util::{SinkExt, StreamExt};
-use iroh::endpoint::presets;
-use iroh::{Endpoint, EndpointId, SecretKey};
+use net::client::DialError;
+use net::wire::Refusal;
+use net::{JoinCode, Net, PublicKey, SecretKey};
+pub use nets::{NetView, Nets};
 use protocol::frame::{self, Kind};
 pub use protocol::liveness::Liveness;
 use protocol::liveness::SleepWatch;
 use protocol::{
-    Approval, CLOSE_ASLEEP, ClientMessage, Command, CommandError, CommandOutput, DaemonState,
-    MIN_PROTOCOL_VERSION, Machine, MachineId, PAIRING_ALPN, PROTOCOL_VERSION, PairRequest,
-    PairResponse, PairingCode, REMOTE_ALPN, ServerMessage, SessionEvent, SessionRef,
-    TerminalColors, TerminalId,
+    Approval, ClientMessage, Command, CommandError, CommandOutput, DaemonState,
+    MIN_PROTOCOL_VERSION, Machine, MachineId, PROTOCOL_VERSION, ServerMessage, SessionEvent,
+    SessionRef, StateChange, TerminalColors, TerminalId,
 };
 use serde::Serialize;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -52,18 +55,18 @@ const UPDATE_BUFFER: usize = 4096;
 /// How long one attempt to connect may take. An attempt at a device that's away resends
 /// at growing gaps, so a fresh one finds a device that just came back sooner.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// Finding a remote daemon can take a lookup and a relay before the first byte.
-const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
+/// Reaching the daemon that showed a join code.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Past the 5 minutes the daemon waits for the digits, in case its answer is slow.
-const PAIR_WAIT_TIMEOUT: Duration = Duration::from_secs(6 * 60);
-/// A pairing answer is digits and a machine's ID and name, so anything longer isn't one.
-const MAX_PAIR_RESPONSE: usize = 64 * 1024;
+const JOIN_WAIT_TIMEOUT: Duration = Duration::from_secs(6 * 60);
 
 /// What the engine knows about one daemon. The state stays after a disconnect,
 /// so a UI can still show it along with when the machine was last seen.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Device {
     pub url: String,
+    /// The ID of the net it's in, if it's in one.
+    pub net: Option<String>,
     pub connection: Connection,
     pub state: Option<DaemonState>,
     /// Milliseconds since the Unix epoch.
@@ -86,6 +89,12 @@ pub enum Connection {
     /// Its machine is asleep: it refused this client during one of the brief wakes a sleeping
     /// Mac has, and nothing has answered since.
     Asleep,
+    /// Its name doesn't resolve, so this device is on another tailnet than the net's, or on
+    /// none. It's tried again when the network changes.
+    NotOnTailnet {
+        /// The net's tailnet, like `tail1234.ts.net`.
+        tailnet: String,
+    },
     /// The daemon and this client have no protocol version in common.
     Incompatible {
         daemon_min: u32,
@@ -115,6 +124,8 @@ pub enum Update {
     SessionReplayed {
         session: SessionRef,
     },
+    /// The nets or their members changed. Read them with [`Engine::nets`].
+    NetsChanged,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -129,7 +140,7 @@ pub enum EngineError {
     #[error("{}", .0.message)]
     Command(CommandError),
     #[error("{0}")]
-    Pairing(String),
+    Join(String),
 }
 
 /// Gets a terminal's frames: [`Kind::Output`] or [`Kind::Reset`] with its payload, which is
@@ -152,54 +163,7 @@ enum Outgoing {
     Ping,
 }
 
-/// What this client needs to reach daemons on other machines.
-pub struct Remote {
-    /// What this client proves to a daemon, and what the daemon's allowed list holds.
-    pub key: SecretKey,
-    pub network: Network,
-}
-
-/// How the engine reaches the network for remote daemons.
-#[derive(Debug, Clone, Default)]
-pub enum Network {
-    /// n0's public relays and address lookup, so a daemon is found by its key alone.
-    #[default]
-    Public,
-    /// Loopback only, with no relay, for tests. Daemons are found only at the addresses
-    /// added to the lookup.
-    Local(iroh::address_lookup::MemoryLookup),
-}
-
-struct RemoteSetup {
-    key: SecretKey,
-    network: Network,
-    /// Bound on first use, so a client with only local daemons never touches the network.
-    endpoint: tokio::sync::OnceCell<Endpoint>,
-}
-
-impl RemoteSetup {
-    async fn endpoint(&self) -> Result<&Endpoint, String> {
-        self.endpoint
-            .get_or_try_init(|| async {
-                let builder = match &self.network {
-                    Network::Public => Endpoint::builder(presets::N0),
-                    Network::Local(lookup) => Endpoint::builder(presets::Minimal)
-                        .clear_ip_transports()
-                        .bind_addr("127.0.0.1:0")
-                        .map_err(|error| error.to_string())?
-                        .address_lookup(lookup.clone()),
-                };
-                builder
-                    .secret_key(self.key.clone())
-                    .bind()
-                    .await
-                    .map_err(|error| format!("couldn't start remote connections: {error}"))
-            })
-            .await
-    }
-}
-
-/// A byte stream a websocket can run over: TCP, or a QUIC stream.
+/// A byte stream a websocket can run over: TCP, or TLS over TCP.
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
@@ -255,10 +219,13 @@ struct Inner {
     updates: broadcast::Sender<Update>,
     next_request: AtomicU64,
     client_name: String,
-    remote: Option<RemoteSetup>,
+    /// Taken after `shared`, never before.
+    nets: Mutex<nets::NetsState>,
     liveness: Liveness,
     /// Wakes every connection that's waiting to try again.
     retry: Notify,
+    /// Each daemon's connection task, by URL.
+    tasks: Mutex<HashMap<String, JoinHandle<()>>>,
 }
 
 impl Inner {
@@ -266,6 +233,14 @@ impl Inner {
         self.shared
             .lock()
             .expect("a panic poisoned the engine state")
+    }
+
+    fn nets_lock(&self) -> MutexGuard<'_, nets::NetsState> {
+        self.nets.lock().expect("a panic poisoned the nets")
+    }
+
+    fn tasks_lock(&self) -> MutexGuard<'_, HashMap<String, JoinHandle<()>>> {
+        self.tasks.lock().expect("a panic poisoned the task list")
     }
 
     fn device_changed(&self, url: &str) {
@@ -278,18 +253,11 @@ impl Inner {
 /// Must be created inside a Tokio runtime. Dropping it closes all connections.
 pub struct Engine {
     inner: Arc<Inner>,
-    /// Each daemon's connection task, by URL.
-    tasks: Mutex<HashMap<String, JoinHandle<()>>>,
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        for (_, task) in self
-            .tasks
-            .lock()
-            .expect("a panic poisoned the task list")
-            .drain()
-        {
+        for (_, task) in self.inner.tasks_lock().drain() {
             task.abort();
         }
     }
@@ -298,20 +266,21 @@ impl Drop for Engine {
 impl Engine {
     /// An engine for daemons on this machine only.
     pub fn new(client_name: impl Into<String>) -> Self {
-        Self::build(client_name.into(), None)
+        Self::with_nets(client_name, Nets::default())
     }
 
-    /// An engine that can also pair with and reach daemons on other machines.
-    pub fn with_remote(client_name: impl Into<String>, remote: Remote) -> Self {
-        let setup = RemoteSetup {
-            key: remote.key,
-            network: remote.network,
-            endpoint: tokio::sync::OnceCell::new(),
-        };
-        Self::build(client_name.into(), Some(setup))
+    /// An engine that also reaches the members of its nets on other machines.
+    pub fn with_nets(client_name: impl Into<String>, nets: Nets) -> Self {
+        let engine = Self::build(client_name.into(), nets::NetsState::new(nets));
+        // The nets this client joined itself are known now. Its machine's net comes once its
+        // daemon connects.
+        if !engine.inner.nets_lock().views().is_empty() {
+            nets::refresh(&engine.inner);
+        }
+        engine
     }
 
-    fn build(client_name: String, remote: Option<RemoteSetup>) -> Self {
+    fn build(client_name: String, nets: nets::NetsState) -> Self {
         let (updates, _) = broadcast::channel(UPDATE_BUFFER);
         Self {
             inner: Arc::new(Inner {
@@ -323,11 +292,11 @@ impl Engine {
                 updates,
                 next_request: AtomicU64::new(1),
                 client_name,
-                remote,
+                nets: Mutex::new(nets),
                 liveness: Liveness::default(),
                 retry: Notify::new(),
+                tasks: Mutex::new(HashMap::new()),
             }),
-            tasks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -350,124 +319,119 @@ impl Engine {
 
     /// Adds a daemon and starts connecting to it. Adding one twice does nothing.
     pub fn add_daemon(&self, url: &str) {
-        let mut shared = self.inner.lock();
-        if shared.daemons.contains_key(url) {
-            return;
-        }
-        shared.daemons.insert(
-            url.to_owned(),
-            DaemonEntry {
-                device: Device {
-                    url: url.to_owned(),
-                    connection: Connection::Connecting,
-                    state: None,
-                    last_seen_ms: None,
-                },
-                outgoing: None,
-                waiting: HashMap::new(),
-            },
-        );
-        drop(shared);
-        let task = tokio::spawn(maintain_connection(self.inner.clone(), url.to_owned()));
-        self.tasks
-            .lock()
-            .expect("a panic poisoned the task list")
-            .insert(url.to_owned(), task);
+        add_daemon(&self.inner, url, None);
     }
 
     /// Disconnects from a daemon and forgets everything it reported.
     pub fn remove_daemon(&self, url: &str) {
-        if let Some(task) = self
-            .tasks
+        remove_daemon(&self.inner, url);
+    }
+
+    /// The nets this client is in, its machine's first.
+    pub fn nets(&self) -> Vec<NetView> {
+        self.inner.nets_lock().views()
+    }
+
+    /// Asks the member daemon that showed `code` to let this client into its net, with a
+    /// key of its own. `name` is what the net lists it as. The answer is digits to show,
+    /// which someone in the net types before [`Engine::finish_join`] returns. A client on a
+    /// machine with a daemon joins through the daemon instead, with [`Command::JoinNet`].
+    pub async fn join(&self, code: &str, name: &str) -> Result<PendingJoin, EngineError> {
+        let code = JoinCode::parse(code)
+            .ok_or_else(|| EngineError::Join("that isn't a join code".to_owned()))?;
+        let key = SecretKey::generate();
+        let pending = tokio::time::timeout(
+            JOIN_TIMEOUT,
+            net::client::start_join(&code, &key, name, None),
+        )
+        .await
+        .map_err(|_| EngineError::Join("the device didn't answer in time".to_owned()))?
+        .map_err(|error| EngineError::Join(error.to_string()))?;
+        Ok(PendingJoin {
+            digits: pending.digits.clone(),
+            name: pending.name.clone(),
+            key,
+            pending,
+        })
+    }
+
+    /// Waits for someone in the net to type the join's digits, then keeps the net and
+    /// connects to its daemons. Returns the net's ID.
+    pub async fn finish_join(&self, join: PendingJoin) -> Result<String, EngineError> {
+        let failed = |message: String| EngineError::Join(message);
+        let (id, entries) =
+            tokio::time::timeout(JOIN_WAIT_TIMEOUT, net::client::finish_join(join.pending))
+                .await
+                .map_err(|_| failed("the device didn't answer in time".to_owned()))?
+                .map_err(|error| failed(error.to_string()))?;
+        let net = Net::from_entries(id, entries).map_err(|error| failed(error.to_string()))?;
+        if !net.is_member(&join.key.public()) {
+            return Err(failed("the net didn't add this device".to_owned()));
+        }
+        self.inner.nets_lock().add_joined(net, join.key);
+        nets::refresh(&self.inner);
+        let _ = self.inner.updates.send(Update::NetsChanged);
+        Ok(id.to_string())
+    }
+
+    /// A daemon of the net that's online, to ask for a join code or remove a member.
+    pub fn online_member(&self, net: &str) -> Option<MachineId> {
+        self.online_members(net)
+            .into_iter()
+            .next()
+            .map(|(id, _)| id)
+    }
+
+    /// The net's daemons that are online, with each one's key.
+    fn online_members(&self, net: &str) -> Vec<(MachineId, String)> {
+        self.inner
             .lock()
-            .expect("a panic poisoned the task list")
-            .remove(url)
+            .daemons
+            .values()
+            .filter(|daemon| daemon.outgoing.is_some())
+            .filter_map(|daemon| daemon.device.state.as_ref())
+            .filter_map(|state| {
+                let reported = state.net.as_ref().filter(|n| n.id == net)?;
+                Some((state.machine.id.clone(), reported.key.clone()))
+            })
+            .collect()
+    }
+
+    /// Removes a member from the net, through any of its daemons that's online, the member
+    /// itself last.
+    pub async fn remove_member(&self, net: &str, key: &str) -> Result<(), EngineError> {
+        let mut daemons = self.online_members(net);
+        daemons.sort_by_key(|(_, daemon)| daemon == key);
+        let (machine, daemon) = daemons
+            .into_iter()
+            .next()
+            .ok_or_else(|| EngineError::Offline("every device in the net".to_owned()))?;
+        let command = Command::RemoveNetMember {
+            key: key.to_owned(),
+        };
+        match self.request(&machine, command).await {
+            // A daemon that removed itself has nothing left to answer this client with.
+            Err(EngineError::Disconnected) if daemon == key => Ok(()),
+            result => result.map(|_| ()),
+        }
+    }
+
+    /// Leaves a net this client joined itself: removes it from the net if any daemon of it
+    /// is online, and forgets it either way.
+    pub async fn leave_net(&self, net: &str) {
+        let key = self
+            .nets()
+            .into_iter()
+            .find(|view| view.id == net && !view.machine)
+            .map(|view| view.key);
+        if let Some(key) = key
+            && let Err(error) = self.remove_member(net, &key).await
         {
-            task.abort();
+            tracing::debug!("left the net without telling it: {error}");
         }
-        // Dropping its waiting requests fails them with `Disconnected`.
-        self.inner.lock().daemons.remove(url);
-        self.inner.device_changed(url);
-    }
-
-    /// Asks a daemon on another machine to pair, using the code it showed. `name` is what
-    /// the daemon lists this client as. The answer is digits to show, which someone at the
-    /// device types before [`Engine::finish_pairing`] returns.
-    pub async fn pair(&self, code: &str, name: &str) -> Result<PendingPairing, EngineError> {
-        let pairing = |message: &str| EngineError::Pairing(message.to_owned());
-        let code = PairingCode::parse(code).ok_or_else(|| pairing("that isn't a pairing code"))?;
-        let daemon: EndpointId = code
-            .daemon_key
-            .parse()
-            .map_err(|_| pairing("that pairing code is damaged"))?;
-        let remote = self
-            .inner
-            .remote
-            .as_ref()
-            .ok_or_else(|| pairing("this client can't reach other machines"))?;
-        let endpoint = remote.endpoint().await.map_err(EngineError::Pairing)?;
-        let request = PairRequest {
-            secret: code.secret,
-            name: name.to_owned(),
-        };
-        let exchange = async {
-            let connection = endpoint
-                .connect(daemon, PAIRING_ALPN)
-                .await
-                .map_err(|error| format!("couldn't reach the device: {error}"))?;
-            let (mut send, recv) = connection.open_bi().await.map_err(describe_closed)?;
-            let request = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
-            send.write_all(&request).await.map_err(describe_write)?;
-            send.finish().map_err(|error| error.to_string())?;
-            let mut answers = BufReader::new(recv.take(MAX_PAIR_RESPONSE as u64));
-            let first = read_answer(&connection, &mut answers).await?;
-            Ok::<_, String>((connection, answers, first))
-        };
-        let (connection, answers, first) = tokio::time::timeout(PAIR_TIMEOUT, exchange)
-            .await
-            .map_err(|_| pairing("the device didn't answer in time"))?
-            .map_err(EngineError::Pairing)?;
-        match first {
-            PairResponse::Confirm { digits, machine } => Ok(PendingPairing {
-                digits,
-                machine,
-                daemon,
-                connection,
-                answers,
-            }),
-            PairResponse::Refused { reason } => Err(EngineError::Pairing(reason)),
-            PairResponse::Paired { .. } | PairResponse::Unknown => Err(pairing(
-                "the device answered in a way this client doesn't know",
-            )),
-        }
-    }
-
-    /// Waits for someone at the device to type the pairing's digits, then adds the device.
-    /// Returns its URL.
-    pub async fn finish_pairing(&self, pending: PendingPairing) -> Result<String, EngineError> {
-        let PendingPairing {
-            daemon,
-            connection,
-            mut answers,
-            ..
-        } = pending;
-        let answer =
-            tokio::time::timeout(PAIR_WAIT_TIMEOUT, read_answer(&connection, &mut answers))
-                .await
-                .map_err(|_| EngineError::Pairing("the device didn't answer in time".to_owned()))?
-                .map_err(EngineError::Pairing)?;
-        connection.close(0u32.into(), b"");
-        match answer {
-            PairResponse::Paired { .. } => {
-                let url = protocol::remote_daemon_url(&daemon.to_string());
-                self.add_daemon(&url);
-                Ok(url)
-            }
-            PairResponse::Refused { reason } => Err(EngineError::Pairing(reason)),
-            PairResponse::Confirm { .. } | PairResponse::Unknown => Err(EngineError::Pairing(
-                "the device answered in a way this client doesn't know".to_owned(),
-            )),
-        }
+        self.inner.nets_lock().forget(net);
+        nets::refresh(&self.inner);
+        let _ = self.inner.updates.send(Update::NetsChanged);
     }
 
     /// All daemons, each with its part of the device and workspace tree.
@@ -528,28 +492,7 @@ impl Engine {
         machine_id: &MachineId,
         command: Command,
     ) -> Result<CommandOutput, EngineError> {
-        let id = self.inner.next_request.fetch_add(1, Ordering::Relaxed);
-        let answer = {
-            let mut shared = self.inner.lock();
-            let reachable = shared.daemons.values_mut().find(|daemon| {
-                daemon.outgoing.is_some()
-                    && daemon.device.state.as_ref().map(|state| &state.machine.id)
-                        == Some(machine_id)
-            });
-            let Some(daemon) = reachable else {
-                return Err(EngineError::Offline(shared.name_of(machine_id)));
-            };
-            let (answer_tx, answer_rx) = oneshot::channel();
-            daemon.waiting.insert(id, answer_tx);
-            if let Some(outgoing) = &daemon.outgoing {
-                let _ = outgoing.send(Outgoing::Message(ClientMessage::Request { id, command }));
-            }
-            answer_rx
-        };
-        answer
-            .await
-            .map_err(|_| EngineError::Disconnected)?
-            .map_err(EngineError::Command)
+        request(&self.inner, machine_id, command).await
     }
 
     /// Starts following a session. Its events stay available, and survive
@@ -699,6 +642,35 @@ impl Engine {
     }
 }
 
+/// See [`Engine::request`].
+async fn request(
+    inner: &Inner,
+    machine_id: &MachineId,
+    command: Command,
+) -> Result<CommandOutput, EngineError> {
+    let id = inner.next_request.fetch_add(1, Ordering::Relaxed);
+    let answer = {
+        let mut shared = inner.lock();
+        let reachable = shared.daemons.values_mut().find(|daemon| {
+            daemon.outgoing.is_some()
+                && daemon.device.state.as_ref().map(|state| &state.machine.id) == Some(machine_id)
+        });
+        let Some(daemon) = reachable else {
+            return Err(EngineError::Offline(shared.name_of(machine_id)));
+        };
+        let (answer_tx, answer_rx) = oneshot::channel();
+        daemon.waiting.insert(id, answer_tx);
+        if let Some(outgoing) = &daemon.outgoing {
+            let _ = outgoing.send(Outgoing::Message(ClientMessage::Request { id, command }));
+        }
+        answer_rx
+    };
+    answer
+        .await
+        .map_err(|_| EngineError::Disconnected)?
+        .map_err(EngineError::Command)
+}
+
 /// Why a connection ended, or never started.
 enum Lost {
     /// What to show until the next attempt.
@@ -707,6 +679,8 @@ enum Lost {
     Unreachable(String),
     /// The daemon refused because its machine is asleep.
     Asleep,
+    /// The daemon's name doesn't resolve on the network this device is on.
+    NotOnTailnet(String),
     /// Asked to try again in the middle of an attempt. What's shown stays as it is, and
     /// the next attempt starts straight away.
     Retry,
@@ -724,24 +698,59 @@ impl From<&str> for Lost {
     }
 }
 
-/// Why a daemon on another machine closed the connection.
-fn refused(error: iroh::endpoint::ConnectionError) -> Lost {
-    match &error {
-        iroh::endpoint::ConnectionError::ApplicationClosed(close)
-            if close.error_code == CLOSE_ASLEEP.into() =>
-        {
-            Lost::Asleep
-        }
-        _ => describe_closed(error).into(),
+/// What a refusal or a failed dial means for what's shown.
+fn lost(error: DialError, tailnet: &str) -> Lost {
+    match error {
+        DialError::NoSuchHost(_) => Lost::NotOnTailnet(tailnet.to_owned()),
+        DialError::Unreachable(reason) => Lost::Unreachable(reason),
+        DialError::Refused(Refusal::Asleep) => Lost::Asleep,
+        DialError::Refused(refusal) => Lost::Because(refusal.to_string()),
+        DialError::Failed(reason) => Lost::Because(reason),
     }
+}
+
+/// Adds a daemon, with the net it's in if it's a member of one, and starts connecting.
+fn add_daemon(inner: &Arc<Inner>, url: &str, net: Option<String>) {
+    let mut shared = inner.lock();
+    if shared.daemons.contains_key(url) {
+        return;
+    }
+    shared.daemons.insert(
+        url.to_owned(),
+        DaemonEntry {
+            device: Device {
+                url: url.to_owned(),
+                net,
+                connection: Connection::Connecting,
+                state: None,
+                last_seen_ms: None,
+            },
+            outgoing: None,
+            waiting: HashMap::new(),
+        },
+    );
+    drop(shared);
+    let task = tokio::spawn(maintain_connection(inner.clone(), url.to_owned()));
+    inner.tasks_lock().insert(url.to_owned(), task);
+    inner.device_changed(url);
+}
+
+fn remove_daemon(inner: &Inner, url: &str) {
+    if let Some(task) = inner.tasks_lock().remove(url) {
+        task.abort();
+    }
+    // Dropping its waiting requests fails them with `Disconnected`.
+    inner.lock().daemons.remove(url);
+    inner.device_changed(url);
 }
 
 /// Keeps one daemon connected for as long as the engine lives.
 async fn maintain_connection(inner: Arc<Inner>, url: String) {
+    let inner = &inner;
     let mut backoff = MIN_BACKOFF;
     loop {
         let mut was_online = false;
-        let outcome = connect_and_run(&inner, &url, &mut was_online).await;
+        let outcome = connect_and_run(inner, &url, &mut was_online).await;
         if was_online {
             backoff = MIN_BACKOFF;
         }
@@ -784,42 +793,37 @@ fn shown_after(shown: &Connection, outcome: Result<Connection, Lost>) -> Option<
             Some(Connection::Offline { reason })
         }
         Err(Lost::Asleep) => Some(Connection::Asleep),
+        Err(Lost::NotOnTailnet(tailnet)) => Some(Connection::NotOnTailnet { tailnet }),
         Err(Lost::Retry) => None,
     }
 }
 
 type Socket = WebSocketStream<Box<dyn Io>>;
 
-/// Opens the websocket the URL describes. The iroh connection comes back too, because
-/// dropping it would close the stream.
-async fn open(
-    inner: &Inner,
-    url: &str,
-) -> Result<(Socket, Option<iroh::endpoint::Connection>), Lost> {
-    if let Some(key) = protocol::remote_daemon_key(url) {
-        let daemon: EndpointId = key
+/// Opens the websocket the URL describes. For a member daemon that's after the TLS
+/// handshake and the swap of entries.
+async fn open(inner: &Arc<Inner>, url: &str) -> Result<Socket, Lost> {
+    if let Some(key) = protocol::member_key(url) {
+        let daemon: PublicKey = key
             .parse()
             .map_err(|_| format!("{url} has a damaged key"))?;
-        let remote = inner
-            .remote
-            .as_ref()
-            .ok_or("this client can't reach other machines")?;
-        let endpoint = remote.endpoint().await?;
-        let connection = endpoint
-            .connect(daemon, REMOTE_ALPN)
-            .await
-            .map_err(|error| Lost::Unreachable(format!("couldn't reach the device: {error}")))?;
-        let (send, recv) = connection.open_bi().await.map_err(refused)?;
-        let stream: Box<dyn Io> = Box::new(tokio::io::join(recv, send));
+        let dial = inner
+            .nets_lock()
+            .member(&daemon)
+            .ok_or("this device isn't in that daemon's net")?;
+        let (stream, entries) =
+            net::client::open_member(&dial.address, &dial.key, daemon, &dial.offer)
+                .await
+                .map_err(|error| lost(error, &dial.domain))?;
+        if inner.nets_lock().merge(dial.offer.net, entries) {
+            nets::refresh(inner);
+        }
+        let stream: Box<dyn Io> = Box::new(stream);
         // The stream is already the daemon's, so the address only fills in the handshake.
         let (socket, _) = tokio_tungstenite::client_async("ws://tectr", stream)
             .await
-            .map_err(|error| {
-                connection
-                    .close_reason()
-                    .map_or_else(|| error.to_string().into(), refused)
-            })?;
-        return Ok((socket, Some(connection)));
+            .map_err(|error| error.to_string())?;
+        return Ok(socket);
     }
     let request = url
         .into_client_request()
@@ -839,72 +843,29 @@ async fn open(
     let (socket, _) = tokio_tungstenite::client_async(request, stream)
         .await
         .map_err(|error| error.to_string())?;
-    Ok((socket, None))
+    Ok(socket)
 }
 
-/// A daemon that refuses a client closes the connection with a reason, which says more
-/// than the error around it.
-/// A pairing that waits for someone at the device to type `digits`. Dropping it stops
-/// waiting, and the device takes it off its list.
+/// A join that waits for someone in the net to type `digits`. Dropping it stops waiting, and
+/// the daemon takes the device off its list.
 #[derive(Debug)]
-pub struct PendingPairing {
+pub struct PendingJoin {
     pub digits: String,
-    /// The device it pairs with.
-    pub machine: Machine,
-    daemon: EndpointId,
-    connection: iroh::endpoint::Connection,
-    answers: BufReader<tokio::io::Take<iroh::endpoint::RecvStream>>,
-}
-
-/// One line of the daemon's answers, or why there wasn't one. The daemon says why it closed
-/// in the connection's close reason, which a read error doesn't carry.
-async fn read_answer(
-    connection: &iroh::endpoint::Connection,
-    answers: &mut BufReader<tokio::io::Take<iroh::endpoint::RecvStream>>,
-) -> Result<PairResponse, String> {
-    let mut line = String::new();
-    let read = answers.read_line(&mut line).await;
-    let closed = || connection.close_reason().map(describe_closed);
-    match read {
-        Ok(0) => Err(closed().unwrap_or_else(|| "the device closed the connection".to_owned())),
-        Ok(_) => {
-            serde_json::from_str(&line).map_err(|_| "the device sent something odd back".to_owned())
-        }
-        Err(error) => Err(closed().unwrap_or_else(|| error.to_string())),
-    }
-}
-
-fn describe_closed(error: iroh::endpoint::ConnectionError) -> String {
-    match error {
-        iroh::endpoint::ConnectionError::ApplicationClosed(close) => {
-            let reason = String::from_utf8_lossy(&close.reason).into_owned();
-            if reason.is_empty() {
-                "the device closed the connection".to_owned()
-            } else {
-                reason
-            }
-        }
-        other => other.to_string(),
-    }
-}
-
-fn describe_write(error: iroh::endpoint::WriteError) -> String {
-    match error {
-        iroh::endpoint::WriteError::ConnectionLost(error) => describe_closed(error),
-        other => other.to_string(),
-    }
+    /// The machine of the daemon it asked.
+    pub name: String,
+    key: SecretKey,
+    pending: net::client::PendingJoin,
 }
 
 enum Handshake {
-    /// The iroh connection comes along, because dropping it would close the stream.
-    Ready(Box<Socket>, Option<iroh::endpoint::Connection>),
+    Ready(Box<Socket>),
     /// The daemon answered, and this client can't talk to it.
     Refused(Connection),
 }
 
 /// Connects and agrees on a protocol version.
-async fn handshake(inner: &Inner, url: &str) -> Result<Handshake, Lost> {
-    let (mut socket, connection) = open(inner, url).await?;
+async fn handshake(inner: &Arc<Inner>, url: &str) -> Result<Handshake, Lost> {
+    let mut socket = open(inner, url).await?;
     send(
         &mut socket,
         Outgoing::Message(ClientMessage::Hello {
@@ -931,7 +892,7 @@ async fn handshake(inner: &Inner, url: &str) -> Result<Handshake, Lost> {
         ServerMessage::Welcome { version, .. }
             if (MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&version) =>
         {
-            Ok(Handshake::Ready(Box::new(socket), connection))
+            Ok(Handshake::Ready(Box::new(socket)))
         }
         ServerMessage::Welcome { version, .. } => Ok(refused(version, version)),
         ServerMessage::VersionRejected {
@@ -944,12 +905,17 @@ async fn handshake(inner: &Inner, url: &str) -> Result<Handshake, Lost> {
 
 /// Runs one connection until it ends. Returns what to show from then on, and sets
 /// `online` once the daemon's state has arrived.
-async fn connect_and_run(inner: &Inner, url: &str, online: &mut bool) -> Result<Connection, Lost> {
+async fn connect_and_run(
+    inner: &Arc<Inner>,
+    url: &str,
+    online: &mut bool,
+) -> Result<Connection, Lost> {
+    let remote = protocol::member_key(url).is_some();
     let attempt = tokio::time::timeout(CONNECT_TIMEOUT, handshake(inner, url));
-    let (mut socket, connection) = tokio::select! {
+    let mut socket = tokio::select! {
         result = attempt => {
             match result.map_err(|_| Lost::Unreachable("the device didn't answer in time".to_owned()))?? {
-                Handshake::Ready(socket, connection) => (*socket, connection),
+                Handshake::Ready(socket) => *socket,
                 Handshake::Refused(state) => return Ok(state),
             }
         }
@@ -992,7 +958,7 @@ async fn connect_and_run(inner: &Inner, url: &str, online: &mut bool) -> Result<
                 // Timers stood still while this machine slept, but a daemon on another
                 // machine counted the silence and has let go of this connection. One on
                 // this machine slept too, and its connection is as it was.
-                if connection.is_some() && sleep.slept() >= liveness.daemon_limit() {
+                if remote && sleep.slept() >= liveness.daemon_limit() {
                     return Err("this machine was asleep".to_owned().into());
                 }
                 if !stalled && heard.elapsed() >= liveness.stalled_after {
@@ -1054,7 +1020,7 @@ fn handle_frame(inner: &Inner, url: &str, data: Vec<u8>) {
 }
 
 fn handle_message(
-    inner: &Inner,
+    inner: &Arc<Inner>,
     url: &str,
     message: ServerMessage,
     outgoing: &mpsc::UnboundedSender<Outgoing>,
@@ -1080,8 +1046,11 @@ fn handle_message(
                     daemon.device.connection = Connection::Online { stalled: false };
                     *online = true;
                 }
+                daemon.device.net = state.net.as_ref().map(|net| net.id.clone());
                 daemon.device.state = Some(state);
             }
+            nets::reconnected(inner, url);
+            nets::refresh(inner);
             inner.device_changed(url);
         }
         ServerMessage::StateChanged { change } => {
@@ -1092,7 +1061,11 @@ fn handle_message(
                 };
                 if let Some(state) = &mut daemon.device.state {
                     state.apply(&change);
+                    daemon.device.net = state.net.as_ref().map(|net| net.id.clone());
                 }
+            }
+            if let StateChange::NetChanged { .. } = change {
+                nets::refresh(inner);
             }
             inner.device_changed(url);
         }
@@ -1228,6 +1201,38 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_member_whose_name_does_not_resolve_is_on_another_tailnet() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = SecretKey::generate();
+        let address = net::Address {
+            host: "devbox.tail1234.invalid".to_owned(),
+            port: 7768,
+        };
+        let mut net = Net::create(&daemon, "tail1234.invalid", "devbox", address, 1).unwrap();
+        let phone = SecretKey::generate();
+        net.add(&daemon, phone.public(), "phone", None, daemon.public(), 2)
+            .unwrap();
+        ClientStore::new(dir.path()).save(&[(net, phone)]).unwrap();
+
+        let engine = Engine::with_nets(
+            "test",
+            Nets {
+                store: Some(ClientStore::new(dir.path())),
+                machine_key: None,
+            },
+        );
+        engine.wait_until_settled().await;
+        let devices = engine.devices();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(
+            devices[0].connection,
+            Connection::NotOnTailnet {
+                tailnet: "tail1234.invalid".to_owned()
+            }
+        );
+    }
 
     #[test]
     fn a_sleeping_device_stays_asleep_until_it_answers_otherwise() {

@@ -27,3 +27,8 @@ export function spacedDigits(digits: string): string {
   const middle = Math.floor(digits.length / 2);
   return `${digits.slice(0, middle)} ${digits.slice(middle)}`;
 }
+
+/** A join code is `tectr:<host>:<port>:<key>:<secret>`, which is all this checks before asking. */
+export function looksLikeJoinCode(text: string): boolean {
+  return /^tectr:[A-Za-z0-9.-]+:\d+:[0-9a-f]{64}:[A-Za-z0-9]+$/.test(text.trim());
+}

@@ -427,24 +427,53 @@ export interface DaemonState {
   awake_until_ms?: number;
   /** The device's library of MCP servers. A workspace's agents get the ones it adds. */
   mcp_servers?: McpServer[];
-  /** The clients on other machines that may connect, oldest first. */
-  paired_clients?: PairedClient[];
-  /** Clients waiting for the digits they show to be typed here, oldest first. */
-  pairing_requests?: PairingRequest[];
+  /** The net this device is in, if any. */
+  net?: NetState;
+  /** Devices waiting for the digits they show to be typed, oldest first. */
+  join_requests?: JoinRequest[];
   /** Clones into new workspaces that are going or failed, oldest first. */
   clones?: RepoClone[];
 }
 
-export interface PairingRequest {
+export interface JoinRequest {
   key: string;
   name: string;
 }
 
-/** A client on another machine that may connect to a daemon, by the key it proves. */
-export interface PairedClient {
+/** A set of devices that trust each other completely, inside one Tailscale tailnet. */
+export interface NetState {
+  id: string;
+  /** The tailnet's MagicDNS domain, like `tail1234.ts.net`. */
+  domain: string;
+  /** This device's key in the net. */
+  key: string;
+  /** In the order they joined. */
+  members: NetMember[];
+  /** The signed entries, which only the engine reads. */
+  entries: string[];
+  /** Why members can't reach the daemon right now, such as Tailscale being off. */
+  problem?: string;
+}
+
+export interface NetMember {
   key: string;
   name: string;
-  paired_at_ms: number;
+  /** Where its daemon listens, as `host:port`. Left out for a device with no daemon. */
+  address?: string;
+  added_at_ms: number;
+  /** Who added it. Left out for the member that started the net. */
+  added_by?: string;
+}
+
+/** A net as the engine knows it: this machine's daemon's, or one this app joined itself. */
+export interface NetView {
+  id: string;
+  domain: string;
+  /** This app's key in the net. */
+  key: string;
+  members: NetMember[];
+  /** Whether it's this machine's daemon's net. */
+  machine: boolean;
 }
 
 /** How agents reach an MCP server. Values may name the daemon's environment as `${NAME}`. */
@@ -500,10 +529,14 @@ export type Connection =
   | { state: "offline"; reason: string }
   /** It refused during one of the brief wakes a sleeping Mac has, and hasn't answered since. */
   | { state: "asleep" }
+  /** Its name doesn't resolve, so this machine is on another tailnet than the net's. */
+  | { state: "not_on_tailnet"; tailnet: string }
   | { state: "incompatible"; daemon_min: number; daemon_max: number };
 
 export interface Device {
   url: string;
+  /** The net it's in, if any. */
+  net: string | null;
   connection: Connection;
   state: DaemonState | null;
   last_seen_ms: number | null;
@@ -694,11 +727,19 @@ export type Command =
   /** Replaces the tab, going back to just before the message at `prompt_seq`. Answered with
    * `session`. */
   | { command: "redo_prompt"; session_id: string; prompt_seq: number; edit?: boolean }
-  | { command: "start_pairing" }
-  /** Answered with `paired`. */
-  | { command: "confirm_pairing"; digits: string }
-  | { command: "cancel_pairing" }
-  | { command: "remove_paired_client"; key: string };
+  | { command: "create_net" }
+  /** Answered with `join_code`. */
+  | { command: "start_adding_device" }
+  /** Answered with `device_added`. */
+  | { command: "confirm_device"; digits: string }
+  | { command: "stop_adding_device" }
+  /** This device's own key leaves the net. */
+  | { command: "remove_net_member"; key: string }
+  /** Answered with `joining`, once the device that showed the code has the request. */
+  | { command: "join_net"; code: string }
+  /** Resolves once the digits are typed in the net. */
+  | { command: "finish_joining_net" }
+  | { command: "cancel_joining_net" };
 
 export type CommandOutput =
   | { output: "workspace"; workspace: Workspace }
@@ -728,9 +769,11 @@ export type CommandOutput =
   | { output: "image_added"; id: string }
   /** Base64. A thumbnail can be a different type from its image. */
   | { output: "image"; data: string; mime: string }
-  /** A code that lets machines ask to pair until it expires. */
-  | { output: "pairing"; code: string; expires_at_ms: number }
-  | { output: "paired"; client: PairedClient }
+  /** A code that lets a device ask to join until it expires. */
+  | { output: "join_code"; code: string; expires_at_ms: number }
+  | { output: "device_added"; member: NetMember }
+  /** The digits to type in the net, and the name of the device that showed the code. */
+  | { output: "joining"; digits: string; name: string }
   /** The end of what a background task wrote. */
   | { output: "task_output"; text: string; truncated: boolean }
   /** Relative to the session's folder. */
@@ -772,30 +815,31 @@ export function reconnect(): Promise<void> {
   return invoke("reconnect");
 }
 
-/** Asks a device on another machine to pair, using the code it showed. The answer is the
- * digits to type on it, and `finishPairing` waits for that. */
-export function pairDevice(code: string): Promise<{ digits: string; machine: string }> {
-  return invoke("pair_device", { code });
+/** Asks the device that showed `code` to let this app into its net, for a machine with no
+ * daemon of its own. The answer is the digits to type in the net, and `finishJoin` waits for
+ * that. */
+export function joinNet(code: string): Promise<{ digits: string; name: string }> {
+  return invoke("join_net", { code });
 }
 
-/** Resolves once the digits are typed on the device, which is then kept. */
-export function finishPairing(): Promise<void> {
-  return invoke("finish_pairing");
+/** Resolves once the digits are typed in the net, which is then kept. */
+export function finishJoin(): Promise<void> {
+  return invoke("finish_join");
 }
 
-/** Stops the pairing under way, which takes this app off the device's waiting list. */
-export function stopPairing(): Promise<void> {
-  return invoke("stop_pairing");
+/** Stops the join under way, which takes this app off the device's waiting list. */
+export function stopJoin(): Promise<void> {
+  return invoke("stop_join");
 }
 
-/** Stops reaching a paired device, taking this app off its allowed list if it's online. */
-export function forgetDevice(url: string): Promise<void> {
-  return invoke("forget_device", { url });
+/** Removes a member from a net this app joined on its own. */
+export function removeMember(net: string, key: string): Promise<void> {
+  return invoke("remove_member", { net, key });
 }
 
-/** The key this app proves to other machines, which their paired clients list. */
-export function clientKey(): Promise<string> {
-  return invoke("client_key");
+/** Leaves a net this app joined on its own. */
+export function leaveNet(net: string): Promise<void> {
+  return invoke("leave_net", { net });
 }
 
 export function errorText(error: unknown): string {
@@ -823,6 +867,29 @@ export function useDevices(): Device[] {
     };
   }, []);
   return devices;
+}
+
+/** The nets this app is in, kept current. */
+export function useNets(): NetView[] {
+  const [nets, setNets] = useState<NetView[]>([]);
+  useEffect(() => {
+    let latest = 0;
+    let active = true;
+    const read = async () => {
+      const id = ++latest;
+      const next = await invoke<NetView[]>("nets");
+      if (active && id === latest) setNets(next);
+    };
+    const stop = listen<boolean>("engine-changed", (event) => {
+      if (event.payload) void read();
+    });
+    void stop.then(read);
+    return () => {
+      active = false;
+      void stop.then((unlisten) => unlisten());
+    };
+  }, []);
+  return nets;
 }
 
 /** One session's history, kept current, and whether it's been read yet, which tells a session

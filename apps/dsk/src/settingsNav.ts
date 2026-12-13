@@ -27,7 +27,6 @@ export const DEVICE_SECTIONS = [
   { id: "general", label: "General" },
   { id: "providers", label: "Providers" },
   { id: "mcp", label: "MCP servers" },
-  { id: "pairing", label: "Pairing" },
 ] as const;
 
 export type DeviceSectionId = (typeof DEVICE_SECTIONS)[number]["id"];
@@ -38,7 +37,7 @@ export function appSections(pages: { id: string; title: string }[]): Section[] {
   return [
     ...pages.map((page) => ({ id: page.id, label: page.title })),
     { id: "keybinds", label: "Keybinds" },
-    { id: "devices", label: "Devices" },
+    { id: "devices", label: "Nets" },
   ];
 }
 

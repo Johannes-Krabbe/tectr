@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use daemon::{AgentLauncher, Config, Daemon, Shell};
-use engine::{Connection, Engine, EngineError, Liveness, Remote};
+use engine::{ClientStore, Connection, Engine, EngineError, Liveness, Nets};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use protocol::{
     AgentCommand, Approval, ArchiveRisk, ClientMessage, ClosedWorkspace, Command, CommandOutput,
@@ -3500,60 +3500,102 @@ async fn without_a_cli_an_agent_still_knows_where_it_is() {
     daemon.shutdown().await;
 }
 
-// Remote clients, over iroh on loopback: no relay, and addresses come from a lookup the test fills in.
+// Nets, with every daemon's tailnet listener on loopback.
 
-async fn remote_daemon(fixture: &Fixture, name: &str) -> Daemon {
+/// A daemon whose members reach it on loopback, as if over a tailnet.
+async fn member_daemon(fixture: &Fixture, name: &str) -> Daemon {
+    member_daemon_at(fixture, name, 0).await
+}
+
+/// One that listens for members at `port`, so it's found at the same place after a restart.
+async fn member_daemon_at(fixture: &Fixture, name: &str, port: u16) -> Daemon {
     Daemon::start(Config {
-        network: daemon::Network::Local,
+        tailnet: daemon::Tailnet::Loopback {
+            domain: "test.ts.net".to_owned(),
+            port,
+        },
         ..fixture.config(name, 0)
     })
     .await
     .unwrap()
 }
 
-async fn pairing_code(local: &Engine, machine: &MachineId) -> String {
-    match local.request(machine, Command::StartPairing).await.unwrap() {
-        CommandOutput::Pairing { code, .. } => code,
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// A client on the daemon's own machine, which proves the daemon's key in its net.
+async fn local_client(daemon: &Daemon) -> Engine {
+    let engine = Engine::with_nets(
+        "e2e",
+        Nets {
+            store: None,
+            machine_key: Some(daemon.net_key_path()),
+        },
+    );
+    engine.add_daemon(&url(daemon));
+    engine.wait_until_settled().await;
+    engine
+}
+
+/// A client on another machine with no daemon, like a phone, keeping its nets in `dir`.
+fn phone(dir: &Path) -> Engine {
+    Engine::with_nets(
+        "e2e-phone",
+        Nets {
+            store: Some(ClientStore::new(dir)),
+            machine_key: None,
+        },
+    )
+}
+
+async fn create_net(local: &Engine, machine: &MachineId) {
+    local.request(machine, Command::CreateNet).await.unwrap();
+    wait_for("the net", || net_of(local, machine)).await;
+}
+
+fn machine_state(engine: &Engine, machine: &MachineId) -> Option<DaemonState> {
+    engine
+        .devices()
+        .into_iter()
+        .filter_map(|device| device.state)
+        .find(|state| &state.machine.id == machine)
+}
+
+fn net_of(engine: &Engine, machine: &MachineId) -> Option<protocol::NetState> {
+    machine_state(engine, machine)?.net
+}
+
+async fn join_code(engine: &Engine, machine: &MachineId) -> String {
+    match engine
+        .request(machine, Command::StartAddingDevice)
+        .await
+        .unwrap()
+    {
+        CommandOutput::JoinCode { code, .. } => code,
         other => panic!("unexpected output {other:?}"),
     }
 }
 
-/// Pairs `remote` the way a person does: it asks with the code, and the digits it shows are
-/// typed on the device.
-async fn pair(
-    local: &Engine,
-    machine: &MachineId,
-    remote: &Engine,
-    code: &str,
-    name: &str,
-) -> String {
-    let pending = remote.pair(code, name).await.unwrap();
-    let confirm = Command::ConfirmPairing {
-        digits: pending.digits.clone(),
-    };
-    local.request(machine, confirm).await.unwrap();
-    remote.finish_pairing(pending).await.unwrap()
-}
-
-fn pairing_requests(local: &Engine) -> Vec<protocol::PairingRequest> {
-    local.devices()[0]
-        .state
-        .as_ref()
-        .map(|state| state.pairing_requests.clone())
+fn join_requests(engine: &Engine, machine: &MachineId) -> Vec<protocol::JoinRequest> {
+    machine_state(engine, machine)
+        .map(|state| state.join_requests)
         .unwrap_or_default()
 }
 
-/// A client on "another machine", which finds the daemon only through the lookup.
-fn remote_engine(daemon: &Daemon) -> Engine {
-    let lookup = iroh::address_lookup::MemoryLookup::new();
-    lookup.add_endpoint_info(daemon.remote_addr().expect("the daemon listens remotely"));
-    Engine::with_remote(
-        "e2e-remote",
-        Remote {
-            key: iroh::SecretKey::generate(),
-            network: engine::Network::Local(lookup),
-        },
-    )
+/// Lets `phone` in the way a person does: it asks with the code, and the digits it shows are
+/// typed on a client of the net. Returns the net's ID.
+async fn join(approver: &Engine, machine: &MachineId, phone: &Engine, code: &str) -> String {
+    let pending = phone.join(code, "Phone").await.unwrap();
+    let confirm = Command::ConfirmDevice {
+        digits: pending.digits.clone(),
+    };
+    approver.request(machine, confirm).await.unwrap();
+    phone.finish_join(pending).await.unwrap()
 }
 
 fn connection(engine: &Engine, url: &str) -> Option<Connection> {
@@ -3564,100 +3606,163 @@ fn connection(engine: &Engine, url: &str) -> Option<Connection> {
         .map(|device| device.connection)
 }
 
-#[tokio::test]
-async fn a_paired_client_works_over_iroh_until_it_is_removed() {
-    let fixture = Fixture::new();
-    let daemon = remote_daemon(&fixture, "d").await;
-    let machine = daemon.machine_id().clone();
-    let local = connect(&daemon).await;
-    assert!(
-        daemon.remote_addr().is_none(),
-        "nothing listens before a pairing"
-    );
-    let code = pairing_code(&local, &machine).await;
+fn member_url(engine: &Engine, machine: &MachineId) -> String {
+    let net = net_of(engine, machine).expect("the daemon is in a net");
+    protocol::member_url(&net.key)
+}
 
-    let remote = remote_engine(&daemon);
-    let url = pair(&local, &machine, &remote, &code, "Phone").await;
-    remote.wait_until_settled().await;
-    assert!(connection(&remote, &url).is_some_and(|connection| connection.is_online()));
-    let client = wait_for("the paired client", || {
-        local.devices()[0]
-            .state
-            .as_ref()
-            .and_then(|state| state.paired_clients.first().cloned())
+/// Waits for `engine` to be online with the daemon of `machine`, reached as a member.
+async fn online(engine: &Engine, machine: &MachineId) {
+    wait_for("the member daemon to be online", || {
+        engine
+            .devices()
+            .into_iter()
+            .find(|device| {
+                device.url.starts_with("net://")
+                    && device.state.as_ref().map(|s| &s.machine.id) == Some(machine)
+            })
+            .filter(|device| device.connection.is_online())
+            .map(|_| ())
     })
     .await;
-    assert_eq!(client.name, "Phone");
+}
+
+#[tokio::test]
+async fn a_member_works_over_the_tailnet_until_it_is_removed() {
+    let fixture = Fixture::new();
+    let daemon = member_daemon(&fixture, "d").await;
+    let machine = daemon.machine_id().clone();
+    let local = local_client(&daemon).await;
+    assert!(
+        local
+            .request(&machine, Command::StartAddingDevice)
+            .await
+            .is_err(),
+        "a daemon in no net has nothing to add to"
+    );
+    create_net(&local, &machine).await;
+    let code = join_code(&local, &machine).await;
+
+    let phone_dir = tempfile::tempdir().unwrap();
+    let phone = phone(phone_dir.path());
+    let net = join(&local, &machine, &phone, &code).await;
+    online(&phone, &machine).await;
+    let url = member_url(&local, &machine);
+    let views = phone.nets();
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].id, net);
+    assert_eq!(views[0].domain, "test.ts.net");
+    assert!(!views[0].machine);
+    let members: Vec<String> = views[0].members.iter().map(|m| m.name.clone()).collect();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[1], "Phone");
+    let phone_key = views[0].key.clone();
+    let device = phone.devices().into_iter().find(|d| d.url == url).unwrap();
+    assert_eq!(device.net.as_deref(), Some(net.as_str()));
 
     // The same protocol as loopback, agents included.
     let (_, session) =
-        start_ready_session(&remote, &machine, &fixture.repo, PermissionMode::Auto).await;
-    prompt(&remote, &session, "echo over iroh").await.unwrap();
+        start_ready_session(&phone, &machine, &fixture.repo, PermissionMode::Auto).await;
+    prompt(&phone, &session, "echo over tailnet").await.unwrap();
     wait_for("the echo", || {
-        (agent_text(&remote, &session) == ["over", "iroh"]).then_some(())
+        (agent_text(&phone, &session) == ["over", "tailnet"]).then_some(())
     })
     .await;
 
-    for command in [
-        Command::StartPairing,
-        Command::ConfirmPairing {
-            digits: "123456".to_owned(),
-        },
-    ] {
-        let refused = remote.request(&machine, command).await.unwrap_err();
-        assert!(
-            refused
-                .to_string()
-                .contains("only happens on the device itself"),
-            "{refused}"
-        );
-    }
+    // A phone keeps its nets.
+    drop(phone);
+    let phone = self::phone(phone_dir.path());
+    assert_eq!(phone.nets().len(), 1);
+    online(&phone, &machine).await;
 
     local
-        .request(&machine, Command::RemovePairedClient { key: client.key })
+        .request(
+            &machine,
+            Command::RemoveNetMember {
+                key: phone_key.clone(),
+            },
+        )
         .await
         .unwrap();
-    let reason = wait_for("the removed client to go offline", || {
-        match connection(&remote, &url) {
-            Some(Connection::Offline { reason }) if reason.contains("not paired") => Some(reason),
+    let reason = wait_for("the removed phone to go offline", || {
+        match connection(&phone, &url) {
+            Some(Connection::Offline { reason }) if reason.contains("isn't a member") => {
+                Some(reason)
+            }
             _ => None,
         }
     })
     .await;
-    assert!(reason.contains("not paired"), "{reason}");
+    assert!(reason.contains("isn't a member"), "{reason}");
+    let members = net_of(&local, &machine).unwrap().members;
+    assert_eq!(members.len(), 1);
+
+    // What the removed phone signs now, naming only what it knew before, doesn't get in.
+    let (mut kept, key) = ClientStore::new(phone_dir.path()).nets().remove(0);
+    let daemon_key: net::PublicKey = net_of(&local, &machine).unwrap().key.parse().unwrap();
+    kept.remove(&key, daemon_key, 1).unwrap();
+    let member = kept.members().get(&daemon_key).cloned();
+    assert!(member.is_none(), "the phone's own view lost the daemon");
+    let address = net::JoinCode::parse(&join_code(&local, &machine).await)
+        .unwrap()
+        .address;
+    let offer = net::wire::Offer {
+        net: kept.id(),
+        entries: kept.entries().cloned().collect(),
+        sync_only: false,
+    };
+    let refused = net::client::open_member(&address, &key, daemon_key, &offer)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused,
+        net::client::DialError::Refused(net::wire::Refusal::NotMember)
+    );
+    local
+        .request(&machine, Command::StopAddingDevice)
+        .await
+        .unwrap();
+    let net = net_of(&local, &machine).unwrap();
+    assert_eq!(net.members.len(), 1, "the daemon is still in its net");
     daemon.shutdown().await;
 }
 
 #[tokio::test]
-async fn an_idle_remote_client_stays_connected_by_pinging() {
+async fn an_idle_member_stays_connected_by_pinging() {
     let fixture = Fixture::new();
     let silence = Duration::from_millis(600);
     let daemon = Daemon::start(Config {
-        network: daemon::Network::Local,
+        tailnet: daemon::Tailnet::Loopback {
+            domain: "test.ts.net".to_owned(),
+            port: 0,
+        },
         client_silence: silence,
         ..fixture.config("d", 0)
     })
     .await
     .unwrap();
     let machine = daemon.machine_id().clone();
-    let local = connect(&daemon).await;
-    let code = pairing_code(&local, &machine).await;
+    let local = local_client(&daemon).await;
+    create_net(&local, &machine).await;
+    let code = join_code(&local, &machine).await;
 
-    let remote = remote_engine(&daemon).with_liveness(Liveness {
+    let phone_dir = tempfile::tempdir().unwrap();
+    let phone = phone(phone_dir.path()).with_liveness(Liveness {
         ping_every: Duration::from_millis(100),
         stalled_after: Duration::from_millis(400),
         silence_limit: Duration::from_millis(800),
     });
-    let url = pair(&local, &machine, &remote, &code, "Phone").await;
-    remote.wait_until_settled().await;
+    join(&local, &machine, &phone, &code).await;
+    online(&phone, &machine).await;
+    let url = member_url(&local, &machine);
 
     // Nothing happens for several times what either end would wait in silence.
     tokio::time::sleep(silence * 4).await;
     assert_eq!(
-        connection(&remote, &url),
+        connection(&phone, &url),
         Some(Connection::Online { stalled: false })
     );
-    let device = remote.devices().into_iter().find(|d| d.url == url).unwrap();
+    let device = phone.devices().into_iter().find(|d| d.url == url).unwrap();
     assert_eq!(device.last_seen_ms, None, "it never dropped");
     daemon.shutdown().await;
 }
@@ -3665,144 +3770,310 @@ async fn an_idle_remote_client_stays_connected_by_pinging() {
 #[tokio::test]
 async fn strangers_and_wrong_codes_are_refused() {
     let fixture = Fixture::new();
-    let daemon = remote_daemon(&fixture, "d").await;
+    let daemon = member_daemon(&fixture, "d").await;
     let machine = daemon.machine_id().clone();
-    let local = connect(&daemon).await;
-    let code = pairing_code(&local, &machine).await;
-    let parsed = protocol::PairingCode::parse(&code).unwrap();
+    let local = local_client(&daemon).await;
+    create_net(&local, &machine).await;
+    let code = join_code(&local, &machine).await;
+    let parsed = net::JoinCode::parse(&code).unwrap();
+    let id: net::Hash = net_of(&local, &machine).unwrap().id.parse().unwrap();
 
-    // Knowing the key isn't enough to connect.
-    let stranger = remote_engine(&daemon);
-    let url = protocol::remote_daemon_url(&parsed.daemon_key);
-    stranger.add_daemon(&url);
-    stranger.wait_until_settled().await;
-    match connection(&stranger, &url) {
-        Some(Connection::Offline { reason }) => assert!(reason.contains("not paired"), "{reason}"),
-        other => panic!("a stranger got {other:?}"),
-    }
+    // Knowing the address and key isn't enough to connect.
+    let stranger_key = net::SecretKey::generate();
+    let offer = net::wire::Offer {
+        net: id,
+        entries: vec![],
+        sync_only: false,
+    };
+    let refused = net::client::open_member(&parsed.address, &stranger_key, parsed.key, &offer)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused,
+        net::client::DialError::Refused(net::wire::Refusal::NotMember)
+    );
+    // Nor is a daemon with the right address and another key.
+    let impostor = net::client::open_member(
+        &parsed.address,
+        &stranger_key,
+        net::SecretKey::generate().public(),
+        &offer,
+    )
+    .await
+    .unwrap_err();
+    assert!(impostor.to_string().contains("different key"), "{impostor}");
 
-    let wrong = protocol::PairingCode {
+    let stranger_dir = tempfile::tempdir().unwrap();
+    let stranger = phone(stranger_dir.path());
+    let wrong = net::JoinCode {
         secret: "0".repeat(32),
         ..parsed.clone()
     };
-    let error = stranger.pair(&wrong.to_string(), "x").await.unwrap_err();
+    let error = stranger.join(&wrong.to_string(), "x").await.unwrap_err();
     assert!(error.to_string().contains("wrong"), "{error}");
-    assert!(stranger.pair("not a code", "x").await.is_err());
+    assert!(stranger.join("not a code", "x").await.is_err());
 
-    let waiting = stranger.pair(&code, "x").await.unwrap();
+    let waiting = stranger.join(&code, "x").await.unwrap();
     wait_for("the stranger to wait", || {
-        (pairing_requests(&local).len() == 1).then_some(())
+        (join_requests(&local, &machine).len() == 1).then_some(())
     })
     .await;
     local
-        .request(&machine, Command::CancelPairing)
+        .request(&machine, Command::StopAddingDevice)
         .await
         .unwrap();
-    let error = stranger.finish_pairing(waiting).await.unwrap_err();
-    assert!(error.to_string().contains("stopped pairing"), "{error}");
-    let error = stranger.pair(&code, "x").await.unwrap_err();
-    assert!(error.to_string().contains("isn't pairing"), "{error}");
-    let state = local.devices()[0].state.clone().unwrap();
-    assert!(state.paired_clients.is_empty());
-    assert!(state.pairing_requests.is_empty());
+    let error = stranger.finish_join(waiting).await.unwrap_err();
+    assert!(error.to_string().contains("stopped adding"), "{error}");
+    let error = stranger.join(&code, "x").await.unwrap_err();
+    assert!(error.to_string().contains("isn't adding"), "{error}");
+    let state = machine_state(&local, &machine).unwrap();
+    assert_eq!(state.net.unwrap().members.len(), 1);
+    assert!(state.join_requests.is_empty());
+    assert!(stranger.nets().is_empty());
     daemon.shutdown().await;
 }
 
 #[tokio::test]
 async fn someone_else_with_the_code_stays_out_unless_their_digits_are_typed() {
     let fixture = Fixture::new();
-    let daemon = remote_daemon(&fixture, "d").await;
+    let daemon = member_daemon(&fixture, "d").await;
     let machine = daemon.machine_id().clone();
-    let local = connect(&daemon).await;
-    let code = pairing_code(&local, &machine).await;
-    let phone = remote_engine(&daemon);
-    let stranger = remote_engine(&daemon);
+    let local = local_client(&daemon).await;
+    create_net(&local, &machine).await;
+    let code = join_code(&local, &machine).await;
+    let (phone_dir, stranger_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let phone = phone(phone_dir.path());
+    let stranger = self::phone(stranger_dir.path());
 
     // Whoever stops waiting comes off the list, and their digits stop working.
-    let gone = stranger.pair(&code, "iPhone").await.unwrap();
+    let gone = stranger.join(&code, "iPhone").await.unwrap();
     let digits = gone.digits.clone();
     wait_for("the first to wait", || {
-        (pairing_requests(&local).len() == 1).then_some(())
+        (join_requests(&local, &machine).len() == 1).then_some(())
     })
     .await;
     drop(gone);
     wait_for("the first to stop waiting", || {
-        pairing_requests(&local).is_empty().then_some(())
+        join_requests(&local, &machine).is_empty().then_some(())
     })
     .await;
-    let confirm = |digits: &str| Command::ConfirmPairing {
+    let confirm = |digits: &str| Command::ConfirmDevice {
         digits: digits.to_owned(),
     };
     assert!(local.request(&machine, confirm(&digits)).await.is_err());
 
-    let stranger_pending = stranger.pair(&code, "iPhone").await.unwrap();
-    let phone_pending = phone.pair(&code, "iPhone").await.unwrap();
+    let stranger_pending = stranger.join(&code, "iPhone").await.unwrap();
+    let phone_pending = phone.join(&code, "iPhone").await.unwrap();
     wait_for("both to wait", || {
-        (pairing_requests(&local).len() == 2).then_some(())
+        (join_requests(&local, &machine).len() == 2).then_some(())
     })
     .await;
     assert_ne!(stranger_pending.digits, phone_pending.digits);
-    assert_eq!(phone_pending.machine.id, machine);
     local
         .request(&machine, confirm(&phone_pending.digits))
         .await
         .unwrap();
-    let url = phone.finish_pairing(phone_pending).await.unwrap();
-    let error = stranger.finish_pairing(stranger_pending).await.unwrap_err();
+    phone.finish_join(phone_pending).await.unwrap();
+    let error = stranger.finish_join(stranger_pending).await.unwrap_err();
     assert!(error.to_string().contains("another"), "{error}");
 
-    phone.wait_until_settled().await;
-    assert!(connection(&phone, &url).is_some_and(|connection| connection.is_online()));
-    stranger.add_daemon(&url);
-    stranger.wait_until_settled().await;
-    match connection(&stranger, &url) {
-        Some(Connection::Offline { reason }) => assert!(reason.contains("not paired"), "{reason}"),
-        other => panic!("the stranger got {other:?}"),
-    }
-    let state = local.devices()[0].state.clone().unwrap();
-    assert_eq!(state.paired_clients.len(), 1);
-    assert!(state.pairing_requests.is_empty());
+    online(&phone, &machine).await;
+    assert!(stranger.nets().is_empty());
+    let state = machine_state(&local, &machine).unwrap();
+    assert_eq!(state.net.unwrap().members.len(), 2);
+    assert!(state.join_requests.is_empty());
     daemon.shutdown().await;
 }
 
-#[tokio::test]
-async fn a_paired_daemon_listens_again_after_a_restart() {
-    let fixture = Fixture::new();
-    let daemon = remote_daemon(&fixture, "d").await;
-    let machine = daemon.machine_id().clone();
-    let local = connect(&daemon).await;
-    let code = pairing_code(&local, &machine).await;
-    let key = iroh::SecretKey::generate();
-    let lookup = iroh::address_lookup::MemoryLookup::new();
-    lookup.add_endpoint_info(daemon.remote_addr().unwrap());
-    let remote = Engine::with_remote(
-        "e2e-remote",
-        Remote {
-            key: key.clone(),
-            network: engine::Network::Local(lookup.clone()),
-        },
+/// `joining`'s daemon joins the net of `member`'s, with the digits typed on `approver`.
+async fn join_daemon(approver: &Engine, member: &MachineId, joining: &Engine, machine: &MachineId) {
+    let code = join_code(approver, member).await;
+    let CommandOutput::Joining { digits, .. } = joining
+        .request(machine, Command::JoinNet { code })
+        .await
+        .unwrap()
+    else {
+        panic!("no digits");
+    };
+    let confirm = Command::ConfirmDevice { digits };
+    let (confirmed, finished) = tokio::join!(
+        approver.request(member, confirm),
+        joining.request(machine, Command::FinishJoiningNet)
     );
-    let url = pair(&local, &machine, &remote, &code, "Laptop").await;
-    drop(remote);
-    drop(local);
-    daemon.shutdown().await;
+    confirmed.unwrap();
+    finished.unwrap();
+    wait_for("the daemon to be in the net", || net_of(joining, machine)).await;
+}
 
-    let daemon = remote_daemon(&fixture, "d").await;
-    let addr = daemon
-        .remote_addr()
-        .expect("a daemon with paired clients listens straight away");
-    lookup.set_endpoint_info(addr);
-    let remote = Engine::with_remote(
-        "e2e-remote",
-        Remote {
-            key,
-            network: engine::Network::Local(lookup),
-        },
+#[tokio::test]
+async fn a_phone_reaches_every_daemon_in_the_net_and_any_member_can_remove_any_other() {
+    let fixture = Fixture::new();
+    let laptop = member_daemon(&fixture, "laptop").await;
+    let devbox = member_daemon(&fixture, "devbox").await;
+    let (laptop_id, devbox_id) = (laptop.machine_id().clone(), devbox.machine_id().clone());
+    let on_laptop = local_client(&laptop).await;
+    let on_devbox = local_client(&devbox).await;
+    create_net(&on_laptop, &laptop_id).await;
+    join_daemon(&on_laptop, &laptop_id, &on_devbox, &devbox_id).await;
+    let net = net_of(&on_devbox, &devbox_id).unwrap();
+    assert_eq!(net.id, net_of(&on_laptop, &laptop_id).unwrap().id);
+    assert_eq!(net.members.len(), 2);
+    assert!(
+        net.members[1].address.is_some(),
+        "a daemon joins with its address"
     );
-    remote.add_daemon(&url);
-    remote.wait_until_settled().await;
-    assert!(connection(&remote, &url).is_some_and(|connection| connection.is_online()));
-    daemon.shutdown().await;
+    assert!(
+        on_devbox
+            .request(&devbox_id, Command::CreateNet)
+            .await
+            .is_err(),
+        "a daemon is in one net"
+    );
+    // The clients on each machine reach the other daemon too, with their daemon's key.
+    online(&on_devbox, &laptop_id).await;
+    online(&on_laptop, &devbox_id).await;
+
+    // A code from the devbox, with the digits typed on the laptop.
+    let phone_dir = tempfile::tempdir().unwrap();
+    let phone = phone(phone_dir.path());
+    let code = join_code(&on_devbox, &devbox_id).await;
+    let pending = phone.join(&code, "Phone").await.unwrap();
+    wait_for("the phone to wait", || {
+        (join_requests(&on_laptop, &devbox_id).len() == 1).then_some(())
+    })
+    .await;
+    on_laptop
+        .request(
+            &devbox_id,
+            Command::ConfirmDevice {
+                digits: pending.digits.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    phone.finish_join(pending).await.unwrap();
+    online(&phone, &laptop_id).await;
+    online(&phone, &devbox_id).await;
+    let laptop_key = net_of(&on_laptop, &laptop_id).unwrap().key;
+    let phone_member = wait_for("the laptop to hear of the phone", || {
+        net_of(&on_laptop, &laptop_id)
+            .unwrap()
+            .members
+            .into_iter()
+            .find(|member| member.name == "Phone")
+    })
+    .await;
+    assert_eq!(
+        phone_member.added_by.as_deref(),
+        Some(net.members[1].key.as_str()),
+        "the devbox signed it"
+    );
+
+    // The phone lets in a tablet, typing its digits over the tailnet.
+    let tablet_dir = tempfile::tempdir().unwrap();
+    let tablet = self::phone(tablet_dir.path());
+    let code = join_code(&phone, &laptop_id).await;
+    let pending = tablet.join(&code, "Tablet").await.unwrap();
+    let confirm = Command::ConfirmDevice {
+        digits: pending.digits.clone(),
+    };
+    let CommandOutput::DeviceAdded { member } = phone.request(&laptop_id, confirm).await.unwrap()
+    else {
+        panic!("the tablet wasn't added");
+    };
+    tablet.finish_join(pending).await.unwrap();
+    assert_eq!(member.added_by.as_deref(), Some(laptop_key.as_str()));
+    online(&tablet, &devbox_id).await;
+
+    // The phone removes the devbox through the laptop, and the devbox hears of it.
+    let devbox_key = net.members[1].key.clone();
+    phone.remove_member(&net.id, &devbox_key).await.unwrap();
+    wait_for("the devbox to leave the net", || {
+        net_of(&on_devbox, &devbox_id).is_none().then_some(())
+    })
+    .await;
+    wait_for("the phone to let go of the devbox", || {
+        phone
+            .devices()
+            .iter()
+            .all(|device| device.state.as_ref().map(|s| &s.machine.id) != Some(&devbox_id))
+            .then_some(())
+    })
+    .await;
+    assert!(!devbox.net_key_path().exists(), "the devbox forgot its key");
+
+    // The tablet leaves by itself.
+    let tablet_net = tablet.nets()[0].id.clone();
+    tablet.leave_net(&tablet_net).await;
+    assert!(tablet.nets().is_empty());
+    wait_for("the laptop to hear the tablet left", || {
+        let members = net_of(&on_laptop, &laptop_id).unwrap().members;
+        members
+            .iter()
+            .all(|member| member.name != "Tablet")
+            .then_some(())
+    })
+    .await;
+    laptop.shutdown().await;
+    devbox.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_daemon_that_missed_a_join_lets_in_a_device_that_brings_its_entry() {
+    let fixture = Fixture::new();
+    let port = free_port();
+    let laptop = member_daemon(&fixture, "laptop").await;
+    let devbox = member_daemon_at(&fixture, "devbox", port).await;
+    let (laptop_id, devbox_id) = (laptop.machine_id().clone(), devbox.machine_id().clone());
+    let on_laptop = local_client(&laptop).await;
+    let on_devbox = local_client(&devbox).await;
+    create_net(&on_laptop, &laptop_id).await;
+    join_daemon(&on_laptop, &laptop_id, &on_devbox, &devbox_id).await;
+    drop(on_devbox);
+    devbox.shutdown().await;
+
+    let code = join_code(&on_laptop, &laptop_id).await;
+    let phone_dir = tempfile::tempdir().unwrap();
+    let phone = phone(phone_dir.path());
+    join(&on_laptop, &laptop_id, &phone, &code).await;
+    // With the laptop gone too, only the phone can tell the devbox it was added.
+    drop(on_laptop);
+    laptop.shutdown().await;
+
+    let devbox = member_daemon_at(&fixture, "devbox", port).await;
+    let on_devbox = local_client(&devbox).await;
+    online(&phone, &devbox_id).await;
+    let members = net_of(&on_devbox, &devbox_id).unwrap().members;
+    assert!(
+        members.iter().any(|member| member.name == "Phone"),
+        "the phone brought the entry that added it"
+    );
+    devbox.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_daemon_that_moves_tells_the_net() {
+    let fixture = Fixture::new();
+    let laptop = member_daemon(&fixture, "laptop").await;
+    let devbox = member_daemon(&fixture, "devbox").await;
+    let (laptop_id, devbox_id) = (laptop.machine_id().clone(), devbox.machine_id().clone());
+    let on_laptop = local_client(&laptop).await;
+    let on_devbox = local_client(&devbox).await;
+    create_net(&on_laptop, &laptop_id).await;
+    join_daemon(&on_laptop, &laptop_id, &on_devbox, &devbox_id).await;
+    let code = join_code(&on_laptop, &laptop_id).await;
+    let phone_dir = tempfile::tempdir().unwrap();
+    let phone = phone(phone_dir.path());
+    join(&on_laptop, &laptop_id, &phone, &code).await;
+    online(&phone, &devbox_id).await;
+    drop(on_laptop);
+    laptop.shutdown().await;
+
+    // It comes back at another port, and the devbox passes that on to the phone.
+    let laptop = member_daemon(&fixture, "laptop").await;
+    online(&phone, &laptop_id).await;
+    laptop.shutdown().await;
+    devbox.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

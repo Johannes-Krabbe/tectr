@@ -1,7 +1,7 @@
 //! How both ends of a connection notice the other has gone, without waiting for the
 //! transport to. A laptop with its lid closed sends nothing, not even a close, so a
-//! connection to it looks fine until QUIC gives up half a minute later, and what was sent
-//! to it meanwhile would all arrive when it wakes.
+//! connection to it looks fine until TCP gives up minutes later, and what was sent to it
+//! meanwhile would all arrive when it wakes.
 //!
 //! The client pings on a timer, and the daemon's websocket answers every ping. An end that
 //! hears nothing for too long ends the connection, and what was waiting on it fails. The
@@ -24,9 +24,11 @@ impl Default for Liveness {
         Self {
             ping_every: Duration::from_secs(2),
             stalled_after: Duration::from_secs(5),
-            // QUIC resends lost packets at growing gaps, so a few seconds without a network
-            // can be twice that without a byte. This rides out such a gap.
-            silence_limit: Duration::from_secs(10),
+            // A phone that changes networks keeps its tailnet address, so its connections can
+            // live through the switch. Tailscale needs a WireGuard handshake on the new path,
+            // tried every 5 seconds, and TCP resends lost packets at gaps of 1, 2, 4 and 8
+            // seconds, so a switch can go 15 seconds without a byte. This rides that out.
+            silence_limit: Duration::from_secs(20),
         }
     }
 }

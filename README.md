@@ -34,7 +34,7 @@ This installs the app, the `tectr` CLI and `tectr-daemon`, and runs the daemon a
 
 Anything built from source is a dev build: its daemon uses port 7769, `~/Library/Application Support/tectr-dev` and `~/.config/tectr-dev`, so it runs next to the installed app without sharing anything. Only `mise run release` builds use the installed app's port 7767 and `tectr` folders.
 
-Start the daemon. Its websocket listens on loopback only, and other machines reach it over iroh once paired (see below):
+Start the daemon. Its websocket listens on loopback only, and the other devices in its net reach it over Tailscale (see below):
 
 ```sh
 cargo run -p daemon
@@ -83,19 +83,20 @@ tectr mcp copy --from <workspace> --to <workspace>  # also: drop, profile, rm-pr
 
 Topics and workspaces can be named by their exact name or an ID prefix. Single-quote `${VAR}` values so the daemon, not your shell, fills them in.
 
-To reach a daemon on another machine, pair with it. No VPN or port forwarding is needed: connections go over [iroh](https://iroh.computer), directly when the network allows and otherwise through n0's public relays, end-to-end encrypted either way.
+To reach daemons on other machines, put your devices in a net. A net is a set of devices that trust each other completely, inside one [Tailscale](https://tailscale.com) tailnet with MagicDNS on: every member reaches every member's daemon. Nothing tectr runs is reachable from outside the tailnet, and inside it every connection is mutual TLS with keys only the net's members hold. A phone can be in several nets, like a private one and a work one, and reaches whichever matches the tailnet it's on.
 
 ```sh
-tectr pair                             # on the machine to reach: prints a code that works for 5 minutes,
-                                       # then asks for the digits the other machine shows
-tectr add-device <code>                # on the machine that wants in: shows the digits to type there
-tectr unpair <client> [--on <device>]  # take a machine off a device's allowed list
-tectr remove-device <device>           # stop reaching a paired device
+tectr net create                       # on the first machine: starts a net
+tectr net add                          # on any member: prints a code that works for 5 minutes,
+                                       # then asks for the digits the new device shows
+tectr net join <code>                  # on the device that wants in: shows the digits to type
+tectr net members                      # list the nets and their members
+tectr net remove <member>              # remove a member, or this machine, which leaves
 ```
 
-In the desktop app, the same is "Pair another machine" and "Add a device" in Settings under Devices, and a device's Pairing settings.
+A machine with a daemon is in one net at most, and its CLI and desktop app use the daemon's key. In the desktop app, nets are in Settings under Nets. On the phone, they're in Settings, where a code can also be scanned.
 
-Without `--daemon`, the CLI and the app use this machine's daemon and every device paired from this machine. To choose daemons yourself, repeat `--daemon` or set `TECTR_DAEMONS` to a comma-separated list of URLs.
+Without `--daemon`, the CLI and the app use this machine's daemon and every daemon in its nets. To choose loopback daemons yourself, repeat `--daemon` or set `TECTR_DAEMONS` to a comma-separated list of URLs.
 
 Permission modes are `manual`, `auto` (the default), and `yolo`. `yolo` never asks before running anything.
 

@@ -61,7 +61,7 @@ export function workspaceItems(): ActionItem<WorkspaceItemId>[][] {
 export type AppItemId = "next" | "mark-all-read";
 
 /** What's about every topic at once. Only what would do something right now is there, so with
- * nothing waiting or unread there's nothing, and the menu isn't shown. Pairing is in Settings,
+ * nothing waiting or unread there's nothing, and the menu isn't shown. Nets are in Settings,
  * closed workspaces on their device's page, and archived topics on their workspace's page. */
 export function appItems(now: {
   /** Requests waiting on reachable devices. */

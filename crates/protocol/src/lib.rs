@@ -20,9 +20,8 @@
 //! Every enum that can grow has an `Unknown` variant, so an older client can
 //! skip a message or value it doesn't understand.
 //!
-//! The websocket runs over loopback, or over a QUIC stream from iroh for a client on
-//! another machine. That one speaks [`REMOTE_ALPN`], and a client that isn't paired yet
-//! speaks [`PAIRING_ALPN`] once to become paired.
+//! The websocket runs over loopback, or, for a member of the daemon's net on another
+//! machine, over mutual TLS inside a Tailscale tailnet. The `net` crate has that part.
 
 use std::collections::BTreeMap;
 
@@ -88,102 +87,66 @@ pub fn local_daemon_url() -> String {
     format!("ws://127.0.0.1:{}", Channel::current().default_port())
 }
 
-/// Over iroh, a paired client speaks this protocol on one bidirectional stream.
-pub const REMOTE_ALPN: &[u8] = b"tectr/1";
-/// Over iroh, a client that isn't paired yet speaks this to become paired: it sends one
-/// [`PairRequest`] and finishes, and the daemon answers with [`PairResponse`] lines, a
-/// [`PairResponse::Confirm`] and then the outcome, or only a refusal.
-pub const PAIRING_ALPN: &[u8] = b"tectr-pair/2";
-/// The QUIC close code of a daemon that refuses a remote client because its machine is only
-/// briefly awake, as a sleeping Mac is every so often. It would be gone again in seconds, so
-/// showing it as online would only flicker.
-pub const CLOSE_ASLEEP: u32 = 2;
-const REMOTE_SCHEME: &str = "iroh://";
-
-/// The address of a daemon on another machine, reached over iroh by its public key.
-pub fn remote_daemon_url(daemon_key: &str) -> String {
-    format!("{REMOTE_SCHEME}{daemon_key}")
+impl Channel {
+    /// The port this channel's daemon listens on for its net's members, on its Tailscale
+    /// addresses only.
+    pub fn tailnet_port(self) -> u16 {
+        match self {
+            Self::Release => 7768,
+            Self::Dev => 7770,
+        }
+    }
 }
 
-/// The daemon's public key, if this is the address of a daemon reached over iroh.
-pub fn remote_daemon_key(url: &str) -> Option<&str> {
-    url.strip_prefix(REMOTE_SCHEME)
+const MEMBER_SCHEME: &str = "net://";
+
+/// The address the engine knows a member daemon of a net by: its key, which stays the same
+/// when the daemon moves.
+pub fn member_url(key: &str) -> String {
+    format!("{MEMBER_SCHEME}{key}")
+}
+
+/// The member's key, if this is the address of a member daemon.
+pub fn member_key(url: &str) -> Option<&str> {
+    url.strip_prefix(MEMBER_SCHEME)
         .filter(|key| !key.is_empty())
 }
 
-/// What a daemon shows to pair a new client: its public key, which is also where to
-/// reach it, and a secret that only works for a few minutes. The secret only lets a client
-/// ask: someone at the daemon still types the digits that client shows.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PairingCode {
-    pub daemon_key: String,
-    pub secret: String,
-}
-
-impl PairingCode {
-    const PREFIX: &str = "tectr-";
-
-    /// Accepts the code with whatever space copying it added around it.
-    pub fn parse(text: &str) -> Option<Self> {
-        let rest = text.trim().strip_prefix(Self::PREFIX)?;
-        let (daemon_key, secret) = rest.split_once('-')?;
-        let valid =
-            |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric());
-        (valid(daemon_key) && valid(secret)).then(|| Self {
-            daemon_key: daemon_key.to_owned(),
-            secret: secret.to_owned(),
-        })
-    }
-}
-
-impl std::fmt::Display for PairingCode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}{}-{}", Self::PREFIX, self.daemon_key, self.secret)
-    }
-}
-
-/// The one message a client that isn't paired yet sends, over [`PAIRING_ALPN`].
+/// The net a device with a daemon is in, as its daemon sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PairRequest {
-    pub secret: String,
-    /// What the daemon lists this client as, such as its machine's name.
-    pub name: String,
+pub struct NetState {
+    /// The hash of the entry that started the net.
+    pub id: String,
+    /// The tailnet's MagicDNS domain, like `tail1234.ts.net`.
+    pub domain: String,
+    /// This device's key in the net.
+    pub key: String,
+    /// In the order they joined.
+    pub members: Vec<NetMember>,
+    /// The net's signed entries, which clients carry to the net's other daemons.
+    pub entries: Vec<String>,
+    /// Why members can't reach this daemon right now, such as Tailscale being off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "result", rename_all = "snake_case")]
-pub enum PairResponse {
-    /// The secret was right, and the client waits for someone at the daemon to type
-    /// `digits`, which it shows. They're picked for this client, so seeing the code isn't
-    /// enough to get in.
-    Confirm {
-        digits: String,
-        machine: Machine,
-    },
-    /// The client's key is on the allowed list now, so it can connect over [`REMOTE_ALPN`].
-    Paired {
-        machine: Machine,
-    },
-    Refused {
-        reason: String,
-    },
-    #[serde(other)]
-    Unknown,
-}
-
-/// A client on another machine that may connect to this daemon.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PairedClient {
-    /// Its public key, which is what it proves when it connects.
+pub struct NetMember {
     pub key: String,
     pub name: String,
-    pub paired_at_ms: i64,
+    /// Where its daemon listens, as `host:port`, for a device with one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    pub added_at_ms: i64,
+    /// Who added it. None for the member that created the net.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_by: Option<String>,
 }
 
-/// A client that brought the secret of an open code and waits for its digits to be typed.
-/// The digits stay out of the state, so only the client's own screen shows them.
+/// A device that brought the secret of an open join code and waits for its digits to be
+/// typed. The digits stay out of the state, so only the device's own screen shows them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PairingRequest {
+pub struct JoinRequest {
     pub key: String,
     pub name: String,
 }
@@ -763,25 +726,39 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         edit: bool,
     },
-    /// Show a code that lets a client from another machine ask to pair, answered with
-    /// [`CommandOutput::Pairing`]. Only a client on the daemon's own machine can ask, so
-    /// letting a new machine in needs someone at this one. A new code replaces the last,
-    /// which keeps working for a short grace, like every code past its `expires_at_ms`.
-    /// Clients already waiting keep waiting.
-    StartPairing,
-    /// Pair the waiting client that shows `digits`, answered with [`CommandOutput::Paired`].
-    /// The others are refused and the code stops working. Only from the daemon's own
-    /// machine, like [`Command::StartPairing`].
-    ConfirmPairing {
+    /// Start a net with this device as its first member. Needs Tailscale, with MagicDNS on,
+    /// and a daemon that isn't in a net yet.
+    CreateNet,
+    /// Show a code that lets a new device ask to join this daemon's net, answered with
+    /// [`CommandOutput::JoinCode`]. Any member can ask. A new code replaces the last, which
+    /// keeps working for a short grace, like every code past its `expires_at_ms`. Devices
+    /// already waiting keep waiting.
+    StartAddingDevice,
+    /// Add the waiting device that shows `digits`, answered with
+    /// [`CommandOutput::DeviceAdded`]. The others are refused and the code stops working.
+    ConfirmDevice {
         digits: String,
     },
-    /// Stop a code from [`Command::StartPairing`] from working, and refuse every client
+    /// Stop a code from [`Command::StartAddingDevice`] from working, and refuse every device
     /// waiting on one.
-    CancelPairing,
-    /// Take a client off the allowed list. If it's connected, it's disconnected.
-    RemovePairedClient {
+    StopAddingDevice,
+    /// Remove a member from the net, this device included, which is how it leaves. Every
+    /// daemon that hears of it closes that member's connections.
+    RemoveNetMember {
         key: String,
     },
+    /// Signed entries of this daemon's net that a client carries from another member.
+    AddNetEntries {
+        entries: Vec<String>,
+    },
+    /// Join the net whose member showed `code`, answered with [`CommandOutput::Joining`]
+    /// once that member has the request. Only a daemon in no net can join one.
+    JoinNet {
+        code: String,
+    },
+    /// Wait until someone in the net types the digits from [`Command::JoinNet`].
+    FinishJoiningNet,
+    CancelJoiningNet,
     #[serde(other)]
     Unknown,
 }
@@ -882,13 +859,19 @@ pub enum CommandOutput {
         /// A thumbnail can be a different type from its image.
         mime: String,
     },
-    Pairing {
-        /// The [`PairingCode`] as text.
+    JoinCode {
+        /// The code as text, as `net::JoinCode` writes it.
         code: String,
         expires_at_ms: i64,
     },
-    Paired {
-        client: PairedClient,
+    DeviceAdded {
+        member: NetMember,
+    },
+    /// Someone in the net types `digits` to let this daemon in.
+    Joining {
+        digits: String,
+        /// The member daemon's machine.
+        name: String,
     },
     /// The end of what a background task wrote, at most [`MAX_TASK_OUTPUT_BYTES`].
     TaskOutput {
@@ -1115,12 +1098,12 @@ pub struct DaemonState {
     /// The device's library of MCP servers. A workspace's agents get the ones it adds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<McpServer>,
-    /// The clients on other machines that may connect, oldest first.
+    /// The net this device is in, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net: Option<NetState>,
+    /// Devices waiting for their digits to be typed, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub paired_clients: Vec<PairedClient>,
-    /// Clients waiting for their digits to be typed, oldest first.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pairing_requests: Vec<PairingRequest>,
+    pub join_requests: Vec<JoinRequest>,
     /// Repositories being cloned into workspaces, and clones that failed, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clones: Vec<RepoClone>,
@@ -1334,14 +1317,11 @@ impl DaemonState {
                     workspace.mcp = mcp.clone();
                 }
             }
-            StateChange::ClientPaired { client } => {
-                upsert(&mut self.paired_clients, client.clone(), |c| &c.key);
+            StateChange::NetChanged { net } => {
+                self.net = net.clone();
             }
-            StateChange::PairedClientRemoved { key } => {
-                self.paired_clients.retain(|c| &c.key != key);
-            }
-            StateChange::PairingRequestsChanged { requests } => {
-                self.pairing_requests = requests.clone();
+            StateChange::JoinRequestsChanged { requests } => {
+                self.join_requests = requests.clone();
             }
             StateChange::ClonesChanged { clones } => {
                 self.clones = clones.clone();
@@ -2053,16 +2033,14 @@ pub enum StateChange {
         workspace_id: WorkspaceId,
         mcp: BTreeMap<McpServerId, WorkspaceMcp>,
     },
-    ClientPaired {
-        client: PairedClient,
+    /// Replaces the net, whose members, entries or problem changed. The daemon has also
+    /// closed the connections of members that are gone.
+    NetChanged {
+        net: Option<NetState>,
     },
-    /// The daemon has also closed its connections.
-    PairedClientRemoved {
-        key: String,
-    },
-    /// Replaces the clients waiting for their digits to be typed.
-    PairingRequestsChanged {
-        requests: Vec<PairingRequest>,
+    /// Replaces the devices waiting for their digits to be typed.
+    JoinRequestsChanged {
+        requests: Vec<JoinRequest>,
     },
     /// Replaces the clones that are going or failed.
     ClonesChanged {
@@ -2544,33 +2522,11 @@ pub enum StopReason {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_pairing_code_survives_being_copied() {
-        let code = PairingCode {
-            daemon_key: "abc123".into(),
-            secret: "f00d".into(),
-        };
-        let text = code.to_string();
-        assert_eq!(text, "tectr-abc123-f00d");
-        assert_eq!(PairingCode::parse(&format!("  {text}\n")), Some(code));
-        for broken in [
-            "",
-            "tectr-",
-            "tectr-abc",
-            "tectr-abc-",
-            "abc-f00d",
-            "tectr-a b-c",
-            "tectr-a-b-c",
-        ] {
-            assert_eq!(PairingCode::parse(broken), None, "{broken:?}");
-        }
-    }
-
-    #[test]
-    fn remote_urls_carry_the_daemon_key() {
-        let url = remote_daemon_url("abc");
-        assert_eq!(remote_daemon_key(&url), Some("abc"));
-        assert_eq!(remote_daemon_key("iroh://"), None);
-        assert_eq!(remote_daemon_key("ws://127.0.0.1:7769"), None);
+    fn member_urls_carry_the_key() {
+        let url = member_url("abc");
+        assert_eq!(member_key(&url), Some("abc"));
+        assert_eq!(member_key("net://"), None);
+        assert_eq!(member_key("ws://127.0.0.1:7769"), None);
     }
 
     use super::*;
@@ -2676,8 +2632,8 @@ mod tests {
                 server("gone", vec![profile("other")]),
                 server("unused", vec![]),
             ],
-            paired_clients: vec![],
-            pairing_requests: vec![],
+            net: None,
+            join_requests: vec![],
             clones: vec![],
         };
         let got: Vec<(String, Option<String>)> = state
@@ -2713,8 +2669,8 @@ mod tests {
             settings: DeviceSettings::default(),
             awake_until_ms: None,
             mcp_servers: vec![],
-            paired_clients: vec![],
-            pairing_requests: vec![],
+            net: None,
+            join_requests: vec![],
             clones: vec![],
         };
         let change = StateChange::WorkspaceAdded {
@@ -2836,8 +2792,8 @@ mod tests {
             settings: DeviceSettings::default(),
             awake_until_ms: None,
             mcp_servers: vec![],
-            paired_clients: vec![],
-            pairing_requests: vec![],
+            net: None,
+            join_requests: vec![],
             clones: vec![],
         };
         let usage = vec![AgentCommand {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { countdown, qrPath, spacedDigits } from "./pairing.ts";
+import { countdown, looksLikeJoinCode, qrPath, spacedDigits } from "./joining.ts";
 
 test("draws each run of dark modules as one rectangle", () => {
   assert.equal(
@@ -27,6 +27,14 @@ test("counts down in whole seconds, rounding up", () => {
   assert.equal(countdown(-5_000), "0:00");
 });
 
-test("splits pairing digits in the middle", () => {
+test("splits join digits in the middle", () => {
   assert.equal(spacedDigits("482913"), "482 913");
+});
+
+test("knows a join code before asking anyone", () => {
+  const key = "ab".repeat(32);
+  assert.ok(looksLikeJoinCode(` tectr:devbox.tail-12.ts.net:7768:${key}:f00d\n`));
+  assert.ok(!looksLikeJoinCode(`tectr:devbox:port:${key}:f00d`));
+  assert.ok(!looksLikeJoinCode(`tectr:devbox:7768:abc:f00d`));
+  assert.ok(!looksLikeJoinCode("tectr-abc-f00d"));
 });

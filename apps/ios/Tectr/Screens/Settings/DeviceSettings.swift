@@ -6,11 +6,9 @@ import TectrDesign
 struct DeviceView: View {
     @Environment(Store.self) private var store
     @Environment(Toasts.self) private var toasts
-    @Environment(\.dismiss) private var dismiss
     let deviceID: Device.ID
     /// The name being typed, until it's sent.
     @State private var name: String?
-    @State private var forgetting = false
     @State private var closing: Workspace.ID?
     /// The closed workspace whose removal is being confirmed.
     @State private var removing: ClosedWorkspace?
@@ -53,27 +51,11 @@ struct DeviceView: View {
                     NavigationLink { McpServersView(deviceID: deviceID) } label: {
                         LabeledContent("MCP servers", value: "\(device.mcpServers.count)")
                     }
-                    NavigationLink { PairedClientsView(deviceID: deviceID) } label: {
-                        LabeledContent("Pairing", value: "\(device.pairedClients.count)")
-                    }
                 }
                 .disabled(!device.online)
-                Section {
-                    Button("Forget this device", role: .destructive) { forgetting = true }
-                }
             }
             .navigationTitle(device.name)
             .animation(.default, value: timing)
-            .confirmationDialog("Forget \(device.name)?", isPresented: $forgetting, titleVisibility: .visible) {
-                Button("Forget", role: .destructive) {
-                    Task {
-                        await store.forget(device: deviceID)
-                        dismiss()
-                    }
-                }
-            } message: {
-                Text("This phone stops reaching it, and comes off its paired list. Pairing again needs a new code from it")
-            }
             .confirmationDialog(
                 "Remove \(removing?.name ?? "workspace")?",
                 isPresented: Binding { removing != nil } set: { if !$0 { removing = nil } },
@@ -485,151 +467,6 @@ struct McpServerForm: View {
         case .url:
             .http(url: url, headers: KeyValueLines.parse(pairs), oauthClientID: oauthClientID.isEmpty ? nil : oauthClientID)
         }
-    }
-}
-
-struct PairedClientsView: View {
-    @Environment(Store.self) private var store
-    let deviceID: Device.ID
-
-    var body: some View {
-        if let device = store.device(deviceID) {
-            List {
-                Section {
-                    ForEach(device.pairedClients) { client in
-                        LabeledContent(client.name, value: "Paired \(client.paired) ago")
-                            .swipeActions {
-                                Button("Forget", systemImage: "trash", role: .destructive) { store.forget(client.id, on: deviceID) }
-                            }
-                            .contextMenu {
-                                Button("Forget", systemImage: "trash", role: .destructive) { store.forget(client.id, on: deviceID) }
-                            }
-                    }
-                    if device.pairedClients.isEmpty {
-                        Text("No paired clients").foregroundStyle(.secondary)
-                    }
-                } footer: {
-                    Text("Pairing another machine starts on \(device.name) itself")
-                }
-            }
-            .navigationTitle("Pairing")
-        }
-    }
-}
-
-/// Pairs with a device by the code it shows, scanned or pasted, then shows the digits to type
-/// there until they are.
-struct AddDeviceView: View {
-    @Environment(Store.self) private var store
-    @Environment(Toasts.self) private var toasts
-    @Environment(\.dismiss) private var dismiss
-    @State private var code = ""
-    @State private var failure: String?
-    @State private var pairing = false
-    @State private var scanning = false
-    @State private var asked: PendingPairing?
-
-    var body: some View {
-        Form {
-            if let asked {
-                Section {
-                    Text(Self.spaced(asked.digits))
-                        .font(Tokens.Text.title)
-                        .monospacedDigit()
-                        .frame(maxWidth: .infinity)
-                        .textSelection(.enabled)
-                } footer: {
-                    Text("Type these on \(asked.machineName)")
-                }
-            } else {
-                codeForm
-            }
-        }
-        .navigationTitle("Add a device")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .confirmationAction) {
-                if pairing {
-                    ProgressView()
-                } else {
-                    Button("Pair", systemImage: "checkmark", role: .confirm, action: pair)
-                        .disabled(code.isEmpty)
-                }
-            }
-        }
-        // Leaving stops the pairing, so the device stops waiting on this phone.
-        .onDisappear { asked?.stop() }
-        .fullScreenCover(isPresented: $scanning) {
-            CodeScanner { found in
-                code = found
-                scanning = false
-                pair()
-            }
-            .ignoresSafeArea()
-            .overlay(alignment: .topTrailing) {
-                Button("Cancel", systemImage: "xmark") { scanning = false }
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.glass)
-                    .buttonBorderShape(.circle)
-                    .padding()
-            }
-        }
-    }
-
-    @ViewBuilder private var codeForm: some View {
-        if CodeScanner.isAvailable {
-            Section {
-                Button("Scan the code", systemImage: "qrcode.viewfinder") { scanning = true }
-            } footer: {
-                Text("Point the camera at the code the device shows")
-            }
-        }
-        Section {
-            TextField("tectr-...", text: $code)
-                .font(Tokens.Text.codeBody)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .onSubmit(pair)
-            .disabled(pairing)
-            // The system's paste button doesn't ask for clipboard access.
-            PasteButton(payloadType: String.self) { strings in
-                code = strings.first ?? code
-            }
-        } header: {
-            Text("Code")
-        } footer: {
-            if let failure {
-                Text(failure).foregroundStyle(.statusFailed)
-            } else {
-                Text("On the device, open Settings, then Pairing")
-            }
-        }
-    }
-
-    private func pair() {
-        guard !pairing else { return }
-        pairing = true
-        failure = nil
-        Task {
-            do {
-                if let pending = try await store.pair(code: code) {
-                    asked = pending
-                    try await store.finishPairing(pending)
-                    toasts.show("Paired with \(pending.machineName)")
-                    dismiss()
-                }
-            } catch {
-                failure = error.localizedDescription
-            }
-            asked = nil
-            pairing = false
-        }
-    }
-
-    /// `482913` as `482 913`, which is easier to read off one screen and type on another.
-    private static func spaced(_ digits: String) -> String {
-        let middle = digits.index(digits.startIndex, offsetBy: digits.count / 2)
-        return "\(digits[..<middle]) \(digits[middle...])"
     }
 }
 

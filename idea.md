@@ -50,7 +50,7 @@ tectr natively supports multiple machines without a central server in the data p
  │ engine       │             │ engine       │
  └──┬───────┬───┘             └──┬─────┬─────┘
     │       └───────────┐ ┌──────┘     │
-    │ loopback          │ │ iroh       │    websocket (tectr event schema)
+    │ loopback          │ │ tailnet    │    websocket (tectr event schema)
  ┌──┴─────────┐      ┌──┴─┴───────┐  ┌─┴──────────┐
  │ daemon     │      │ daemon     │  │ daemon     │
  │ (laptop)   │      │ (desktop)  │  │ (VPS)      │
@@ -68,9 +68,8 @@ tectr natively supports multiple machines without a central server in the data p
   - **In each app**: rendering, layout, scroll position, secure key storage, push registration, and telling the engine about lifecycle changes.
   - **Streaming**: the engine batches updates, roughly once per frame, and sends small deltas rather than whole transcripts. This applies at both boundaries: Tauri's IPC to the webview and the Swift bindings.
 - **Local use**: a client reaches the daemon on the same machine over loopback, using the same protocol. There is no extra hop or external dependency.
-- **Remote access**: clients reach other daemons over [iroh](https://iroh.computer), which dials a device by its public key, connects directly when the network allows and otherwise through a relay that only forwards end-to-end encrypted traffic. Users set up nothing: there's no VPN to install and nothing to host. The goal is fast and encrypted, not hiding how much traffic flows.
-- **Pairing and auth**: devices pair by QR code or a short code, and each daemon keeps a list of allowed keys, like `authorized_keys`. A connection from any other key is closed before it can do anything.
-- **Other ways to connect**: identity belongs to tectr rather than iroh, so Tailscale or similar can be added later as another way to reach a device, without pairing again.
+- **Remote access**: clients reach other daemons only inside a [Tailscale](https://tailscale.com) tailnet, so the internet sees nothing of tectr but WireGuard, which ignores anyone it doesn't know. Tailscale finds the devices and gets through NAT, and a phone keeps its address across networks.
+- **Nets and auth**: devices that trust each other form a net, and every member reaches every member's daemon. The tailnet isn't trusted: every connection is mutual TLS with tectr's own keys, and the member list is entries signed by the members, which every device checks. A device joins once, with a QR code or a short code and digits typed on any member, and reaches every daemon in the net. A phone can be in several nets, each in its own tailnet.
 - **Offline machines**: the client caches the last known state and shows the machine as offline, with when it was last seen. Nothing new can be created on an offline machine.
 - **Version differences**: daemons on different machines can run different versions, so the protocol negotiates a version on connect.
 - **Phone**: iOS doesn't keep sockets open in the background, so the phone connects to daemons only while open and relies on push notifications otherwise. The app calls the engine's `suspend()` and `resume()` on backgrounding and foregrounding, and every resume is a normal reconnect from the last sequence number.
@@ -82,7 +81,6 @@ Routing everything through a server (client => server => daemon => agent) would 
 
 ### Possible later additions
 
-- **Self-hosted relay**: point iroh at your own relay instead of the public default, so no third party relays your traffic.
 - **Hub for team views or a web client**: an optional aggregator that connects to daemons as a client and offers the same protocol to apps, which treat it as just another daemon.
 
 ## What "fast" means here

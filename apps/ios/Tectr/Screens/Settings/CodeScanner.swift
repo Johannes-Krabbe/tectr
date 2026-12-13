@@ -1,7 +1,7 @@
 import SwiftUI
 import VisionKit
 
-/// Reads a pairing code with the camera: from a QR code, or from the text of one on a screen.
+/// Reads a join code with the camera: from a QR code, or from the text of one on a screen.
 struct CodeScanner: UIViewControllerRepresentable {
     let found: (String) -> Void
 
@@ -48,11 +48,11 @@ struct CodeScanner: UIViewControllerRepresentable {
             }
         }
 
-        /// The first thing shaped like `tectr-<key>-<secret>`, which text on a screen can
-        /// have around it or broken over lines.
+        /// The first thing shaped like `tectr:<host>:<port>:<key>:<secret>`, which text on a
+        /// screen can have around it or broken over lines.
         private static func code(in text: String) -> String? {
             let joined = text.components(separatedBy: .whitespacesAndNewlines).joined()
-            guard let match = joined.firstMatch(of: /tectr-[A-Za-z0-9]+-[A-Za-z0-9]+/) else { return nil }
+            guard let match = joined.firstMatch(of: /tectr:[A-Za-z0-9.\-]+:[0-9]+:[0-9a-f]{64}:[A-Za-z0-9]+/) else { return nil }
             return String(match.output)
         }
     }

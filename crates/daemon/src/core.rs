@@ -29,8 +29,8 @@ use crate::agents::AgentLauncher;
 use crate::awake::{KeepAwake, KeepAwakeCommand};
 use crate::images::{self, Images};
 use crate::mcp::ConfigHome;
-use crate::remote::Network;
 use crate::store::Store;
+use crate::tailscale::Tailnet;
 use crate::terminal::{self, Shell, Subscriber};
 use crate::{acp, folders, git};
 
@@ -43,10 +43,11 @@ use diff::DiffAction;
 mod clones;
 mod import;
 mod mcp;
-mod remote;
+mod membership;
 mod workspaces;
 
-pub(crate) use remote::PAIRING_WAIT;
+pub(crate) use membership::JOIN_WAIT;
+pub(crate) use membership::key_path as net_key_path;
 
 /// The size of a terminal no client shows yet, such as one an agent opened. The first client
 /// to show it gives it its own.
@@ -220,14 +221,23 @@ pub struct Core {
     agent_cli: Option<AgentCli>,
     /// Tells apart the clients showing a terminal.
     next_subscriber: AtomicU64,
-    /// What this daemon proves to remote clients, and what they dial.
-    remote_key: iroh::SecretKey,
-    network: Network,
+    /// How this daemon finds its tailnet, and the port it listens on there.
+    pub(crate) tailnet: Tailnet,
+    pub(crate) tailnet_port: u16,
     /// How long a client may send nothing before its connection ends.
     client_silence: Duration,
-    /// Set once something needs remote clients: a pairing, or a client already paired.
-    endpoint: tokio::sync::OnceCell<iroh::Endpoint>,
-    pairing: Mutex<remote::Pairings>,
+    /// The net this device is in. Its lock is taken after the joins' and before the core's.
+    net: Mutex<Option<membership::LocalNet>>,
+    joins: Mutex<membership::Joins>,
+    /// This daemon on its way into a net.
+    joining: Mutex<Option<membership::OutgoingJoin>>,
+    join_cancelled: tokio::sync::Notify,
+    /// Wakes the listener when the net comes or goes.
+    pub(crate) net_changed: tokio::sync::Notify,
+    spreading: AtomicBool,
+    spread_again: AtomicBool,
+    /// Listens for the net's members, see `crate::remote`.
+    remote_task: Mutex<Option<JoinHandle<()>>>,
     /// Wakes [`Core::expire_keep_awake`] when the keep-awake timer changes.
     awake_timer: tokio::sync::Notify,
     repos: clones::ListedRepos,
@@ -245,7 +255,8 @@ pub struct CoreOptions {
     pub config_home: ConfigHome,
     pub shell: Shell,
     pub agent_cli: Option<AgentCli>,
-    pub network: Network,
+    pub tailnet: Tailnet,
+    pub tailnet_port: u16,
     pub client_silence: Duration,
     pub worktrees: PathBuf,
 }
@@ -261,23 +272,19 @@ impl Core {
             config_home,
             shell,
             agent_cli,
-            network,
+            tailnet,
+            tailnet_port,
             client_silence,
             worktrees,
         } = options;
-        let store = Store::open(&data_dir.join("tectr.db"))?;
-        let remote_key = store.remote_key(|| {
-            let bytes = iroh::SecretKey::generate().to_bytes();
-            bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-        })?;
-        let remote_key: iroh::SecretKey = remote_key
-            .parse()
-            .context("the stored remote key is damaged")?;
+        let mut store = Store::open(&data_dir.join("tectr.db"))?;
+        let local_net = membership::load(data_dir, &mut store)?;
         let machine = Machine {
             id: store.machine_id()?,
             name: store.machine_name()?.unwrap_or_else(|| hostname.clone()),
         };
-        let state = store.load_state(machine)?;
+        let mut state = store.load_state(machine)?;
+        state.net = local_net.as_ref().map(membership::LocalNet::state);
         let last_seq = store.last_seqs()?.into_iter().collect();
         let (signals, _) = broadcast::channel(event_buffer);
         let mut inner = Inner {
@@ -321,11 +328,17 @@ impl Core {
             shell,
             agent_cli,
             next_subscriber: AtomicU64::new(1),
-            remote_key,
-            network,
+            tailnet,
+            tailnet_port,
             client_silence,
-            endpoint: tokio::sync::OnceCell::new(),
-            pairing: Mutex::new(remote::Pairings::default()),
+            net: Mutex::new(local_net),
+            joins: Mutex::new(membership::Joins::default()),
+            joining: Mutex::new(None),
+            join_cancelled: tokio::sync::Notify::new(),
+            net_changed: tokio::sync::Notify::new(),
+            spreading: AtomicBool::new(false),
+            spread_again: AtomicBool::new(false),
+            remote_task: Mutex::new(None),
             awake_timer: tokio::sync::Notify::new(),
             repos: tokio::sync::Mutex::new(None),
             gh_works: AtomicBool::new(false),
@@ -611,10 +624,15 @@ impl Core {
                 prompt_seq,
                 edit,
             } => self.redo_prompt(&session_id, prompt_seq, edit),
-            Command::StartPairing => self.start_pairing().await,
-            Command::ConfirmPairing { digits } => self.confirm_pairing(&digits),
-            Command::CancelPairing => Ok(self.cancel_pairing()),
-            Command::RemovePairedClient { key } => self.remove_paired_client(&key),
+            Command::CreateNet => self.create_net().await,
+            Command::StartAddingDevice => self.start_adding_device(),
+            Command::ConfirmDevice { digits } => self.confirm_device(&digits, None),
+            Command::StopAddingDevice => Ok(self.stop_adding_device()),
+            Command::RemoveNetMember { key } => self.remove_net_member(&key),
+            Command::AddNetEntries { entries } => self.add_net_entries(entries),
+            Command::JoinNet { code } => self.join_net(&code).await,
+            Command::FinishJoiningNet => self.finish_joining_net().await,
+            Command::CancelJoiningNet => Ok(self.cancel_joining_net()),
             Command::Unknown => Err(invalid("this daemon doesn't know that command")),
         }
     }
@@ -2458,8 +2476,14 @@ impl Core {
     pub async fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         // Remote clients go first, so none of them sees agents stopping one by one.
-        if let Some(endpoint) = self.endpoint.get() {
-            endpoint.close().await;
+        let remote = self
+            .remote_task
+            .lock()
+            .expect("a panic poisoned the listener")
+            .take();
+        if let Some(task) = remote {
+            task.abort();
+            let _ = task.await;
         }
         let tasks: Vec<_> = {
             let mut inner = self.lock();
@@ -2965,7 +2989,11 @@ mod tests {
                 opencode_content: None,
                 claude_code: None,
             },
-            network: Network::Local,
+            tailnet: Tailnet::Loopback {
+                domain: "test.ts.net".to_owned(),
+                port: 0,
+            },
+            tailnet_port: 7000,
             client_silence: Duration::from_secs(8),
             // Never the person's own folder. Left behind in the temp directory.
             worktrees: tempfile::tempdir().unwrap().keep(),
@@ -3432,44 +3460,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pairing_takes_the_secret_and_then_the_digits_the_client_shows() {
+    async fn adding_a_device_takes_the_secret_and_then_the_digits_it_shows() {
         let dir = tempfile::tempdir().unwrap();
         let core = Core::open(dir.path(), options("host", None)).unwrap();
+        assert!(
+            core.handle(Command::StartAddingDevice).await.is_err(),
+            "there's no net to add to yet"
+        );
+        core.handle(Command::CreateNet).await.unwrap();
+        assert!(core.handle(Command::CreateNet).await.is_err());
         let start = || async {
-            let Ok(CommandOutput::Pairing { code, .. }) = core.handle(Command::StartPairing).await
+            let Ok(CommandOutput::JoinCode { code, .. }) =
+                core.handle(Command::StartAddingDevice).await
             else {
                 panic!("no code");
             };
-            protocol::PairingCode::parse(&code).unwrap()
+            ::net::JoinCode::parse(&code).unwrap()
         };
-        let request = |secret: &str| protocol::PairRequest {
+        let request = |secret: &str| ::net::wire::JoinRequest {
             secret: secret.to_owned(),
             name: "  Laptop  ".to_owned(),
+            address: None,
         };
-        let refused = |result: Result<remote::PairingWait, protocol::PairResponse>| {
-            matches!(result, Err(protocol::PairResponse::Refused { .. }))
+        let refused = |result: Result<membership::JoinWait, ::net::wire::JoinAnswer>| {
+            matches!(result, Err(::net::wire::JoinAnswer::Refused { .. }))
         };
-        let waiting = || core.snapshot_and_subscribe().0.pairing_requests;
+        let waiting = || core.snapshot_and_subscribe().0.join_requests;
         let confirm = |digits: &str| {
-            core.handle(Command::ConfirmPairing {
+            core.handle(Command::ConfirmDevice {
                 digits: digits.to_owned(),
             })
         };
-        let key = || iroh::SecretKey::generate().public();
+        let key = || ::net::SecretKey::generate().public();
         let laptop = key();
         let stranger = key();
         let phone = key();
 
         let code = start().await;
-        assert_eq!(code.daemon_key, core.remote_id().to_string());
-        assert!(core.remote_addr().is_some(), "pairing starts listening");
-        let laptop_wait = core
-            .request_pairing(&laptop, &request(&code.secret))
-            .unwrap();
-        assert!(!core.is_paired(&laptop), "the secret alone isn't enough");
-        let stranger_wait = core
-            .request_pairing(&stranger, &request(&code.secret))
-            .unwrap();
+        let this_device = core.net_snapshot().unwrap().1.public();
+        assert_eq!(code.key, this_device);
+        assert_eq!(code.address.host, "127.0.0.1");
+        let laptop_wait = core.request_join(laptop, &request(&code.secret)).unwrap();
+        assert!(!core.is_member(&laptop), "the secret alone isn't enough");
+        let stranger_wait = core.request_join(stranger, &request(&code.secret)).unwrap();
         assert_eq!(laptop_wait.digits.len(), 6);
         assert_ne!(laptop_wait.digits, stranger_wait.digits);
         let names: Vec<_> = waiting().into_iter().map(|r| r.name).collect();
@@ -3478,110 +3511,105 @@ mod tests {
         assert!(waiting().len() == 2, "a wrong try changes nothing");
 
         let (first, second) = laptop_wait.digits.split_at(3);
-        let Ok(CommandOutput::Paired { client }) = confirm(&format!("{first} {second}")).await
+        let Ok(CommandOutput::DeviceAdded { member }) = confirm(&format!("{first} {second}")).await
         else {
-            panic!("the digits didn't pair it");
+            panic!("the digits didn't add it");
         };
-        assert_eq!(client.name, "Laptop");
-        assert!(core.is_paired(&laptop));
+        assert_eq!(member.name, "Laptop");
+        assert_eq!(member.added_by, Some(this_device.to_string()));
+        assert!(core.is_member(&laptop));
         assert!(
-            !core.is_paired(&stranger),
+            !core.is_member(&stranger),
             "someone else with the code stays out"
         );
-        assert!(matches!(
-            laptop_wait.answer.await,
-            Ok(protocol::PairResponse::Paired { .. })
-        ));
+        let Ok(::net::wire::JoinAnswer::Joined { entries, .. }) = laptop_wait.answer.await else {
+            panic!("the laptop didn't hear it joined");
+        };
+        assert_eq!(entries.len(), 2);
         assert!(matches!(
             stranger_wait.answer.await,
-            Ok(protocol::PairResponse::Refused { .. })
+            Ok(::net::wire::JoinAnswer::Refused { .. })
         ));
         assert!(waiting().is_empty());
-        assert_eq!(core.snapshot_and_subscribe().0.paired_clients, vec![client]);
+        let state = core.snapshot_and_subscribe().0.net.unwrap();
+        assert_eq!(state.members.len(), 2);
         assert!(
-            refused(core.request_pairing(&phone, &request(&code.secret))),
-            "pairing uses up the code"
+            refused(core.request_join(phone, &request(&code.secret))),
+            "adding one uses up the code"
+        );
+        assert!(
+            refused(core.request_join(laptop, &request(&start().await.secret))),
+            "a member can't join again"
         );
 
         let code = start().await;
         for _ in 0..5 {
-            assert!(refused(core.request_pairing(&phone, &request("wrong"))));
+            assert!(refused(core.request_join(phone, &request("wrong"))));
         }
         assert!(
-            refused(core.request_pairing(&phone, &request(&code.secret))),
+            refused(core.request_join(phone, &request(&code.secret))),
             "too many wrong secrets use the code up"
         );
 
         let code = start().await;
-        let first = core
-            .request_pairing(&phone, &request(&code.secret))
-            .unwrap();
-        let again = core
-            .request_pairing(&phone, &request(&code.secret))
-            .unwrap();
+        let first = core.request_join(phone, &request(&code.secret)).unwrap();
+        let again = core.request_join(phone, &request(&code.secret)).unwrap();
         assert!(
             matches!(
                 first.answer.await,
-                Ok(protocol::PairResponse::Refused { .. })
+                Ok(::net::wire::JoinAnswer::Refused { .. })
             ),
-            "asking again takes the place of the last try"
+            "asking again takes the place of the first try"
         );
         assert_eq!(waiting().len(), 1);
-        let others: Vec<_> = (0..2)
-            .map(|_| {
-                core.request_pairing(&key(), &request(&code.secret))
-                    .unwrap()
-            })
-            .collect();
+        for _ in 0..2 {
+            std::mem::forget(core.request_join(key(), &request(&code.secret)).unwrap());
+        }
         assert!(
-            refused(core.request_pairing(&key(), &request(&code.secret))),
-            "only a few wait at once"
+            refused(core.request_join(key(), &request(&code.secret))),
+            "only a few can wait at once"
         );
-        core.stop_waiting(again.id);
-        assert_eq!(waiting().len(), 2);
+        drop(again);
 
         let replaced = code;
         let code = start().await;
-        let _phone_wait = core
-            .request_pairing(&phone, &request(&replaced.secret))
-            .expect("a replaced code keeps working for its grace");
-        assert_eq!(waiting().len(), 3, "a new code keeps the clients waiting");
-
-        core.handle(Command::CancelPairing).await.unwrap();
-        assert!(!core.pairing_open());
+        assert!(
+            core.request_join(phone, &request(&replaced.secret)).is_ok(),
+            "a replaced code works for its grace"
+        );
+        core.handle(Command::StopAddingDevice).await.unwrap();
+        assert!(!core.adding_open());
         assert!(waiting().is_empty());
-        for other in others {
-            assert!(matches!(
-                other.answer.await,
-                Ok(protocol::PairResponse::Refused { .. })
-            ));
-        }
-        assert!(refused(
-            core.request_pairing(&phone, &request(&code.secret))
-        ));
 
-        let code = start().await;
-        for open in core.pairing_lock().codes.iter_mut() {
-            open.expires_at_ms = now_ms() - 10_001;
+        let _code = start().await;
+        for open in core.joins_lock().codes.iter_mut() {
+            open.expires_at_ms = now_ms() - 60_000;
         }
-        assert!(!core.pairing_open(), "the grace runs out");
-        assert!(refused(
-            core.request_pairing(&phone, &request(&code.secret))
-        ));
+        assert!(!core.adding_open(), "the grace runs out");
+        assert!(refused(core.request_join(phone, &request(&code.secret))));
 
-        let key = laptop.to_string();
-        let remove = || Command::RemovePairedClient { key: key.clone() };
-        core.handle(remove()).await.unwrap();
-        assert!(!core.is_paired(&laptop));
-        assert!(core.handle(remove()).await.is_err());
+        let remove = |key: &::net::PublicKey| Command::RemoveNetMember {
+            key: key.to_string(),
+        };
+        core.handle(remove(&laptop)).await.unwrap();
+        assert!(!core.is_member(&laptop));
+        assert!(core.handle(remove(&laptop)).await.is_err());
         core.shutdown().await;
 
         let reopened = Core::open(dir.path(), options("host", None)).unwrap();
         assert_eq!(
-            reopened.remote_id(),
-            code.daemon_key.parse().unwrap(),
-            "the key survives a restart"
+            reopened.net_snapshot().unwrap().1.public(),
+            this_device,
+            "the net and its key survive a restart"
         );
+        let state = reopened.snapshot_and_subscribe().0.net.unwrap();
+        assert_eq!(state.members.len(), 1);
+        reopened.handle(remove(&this_device)).await.unwrap();
+        assert!(
+            reopened.snapshot_and_subscribe().0.net.is_none(),
+            "leaving forgets the net"
+        );
+        assert!(!membership::key_path(dir.path()).exists());
     }
 
     #[tokio::test]

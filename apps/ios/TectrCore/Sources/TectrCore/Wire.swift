@@ -8,13 +8,15 @@ public enum Wire {
 
     public struct Device: Decodable, Sendable {
         public let url: String
+        /// The ID of the net it's in, if any.
+        public let net: String?
         public let connection: Connection
         public let state: DaemonState?
         /// Milliseconds since the Unix epoch.
         public let lastSeenMs: Int64?
 
         enum CodingKeys: String, CodingKey {
-            case url, connection, state
+            case url, net, connection, state
             case lastSeenMs = "last_seen_ms"
         }
     }
@@ -25,11 +27,13 @@ public enum Wire {
         case offline(reason: String)
         /// It refused during one of the brief wakes a sleeping Mac has, and hasn't answered since.
         case asleep
+        /// Its name doesn't resolve, so the phone is on another tailnet than the net's.
+        case notOnTailnet(tailnet: String)
         case incompatible(daemonMin: UInt32, daemonMax: UInt32)
         case unknown
 
         enum CodingKeys: String, CodingKey {
-            case state, stalled, reason
+            case state, stalled, reason, tailnet
             case daemonMin = "daemon_min"
             case daemonMax = "daemon_max"
         }
@@ -41,6 +45,7 @@ public enum Wire {
             case "online": self = .online(stalled: try c.decodeIfPresent(Bool.self, forKey: .stalled) ?? false)
             case "offline": self = .offline(reason: try c.decodeIfPresent(String.self, forKey: .reason) ?? "")
             case "asleep": self = .asleep
+            case "not_on_tailnet": self = .notOnTailnet(tailnet: try c.decodeIfPresent(String.self, forKey: .tailnet) ?? "")
             case "incompatible":
                 self = .incompatible(
                     daemonMin: try c.decode(UInt32.self, forKey: .daemonMin),
@@ -74,13 +79,17 @@ public enum Wire {
         public let draftImages: [String: [PromptImage]]
         public let commands: [String: [AgentCommand]]
         public let mcpServers: [McpServer]
-        public let pairedClients: [PairedClient]
+        /// The net the device is in, if any.
+        public let net: NetState?
+        /// Devices waiting for their digits to be typed, oldest first.
+        public let joinRequests: [JoinRequest]
 
         enum CodingKeys: String, CodingKey {
             case machine, workspaces, approvals, providers, settings, drafts, commands
             case draftImages = "draft_images"
             case mcpServers = "mcp_servers"
-            case pairedClients = "paired_clients"
+            case net
+            case joinRequests = "join_requests"
             case awakeUntilMs = "awake_until_ms"
         }
 
@@ -96,7 +105,8 @@ public enum Wire {
             draftImages = try c.decodeIfPresent([String: [PromptImage]].self, forKey: .draftImages) ?? [:]
             commands = try c.decodeIfPresent([String: [AgentCommand]].self, forKey: .commands) ?? [:]
             mcpServers = try c.decodeIfPresent([McpServer].self, forKey: .mcpServers) ?? []
-            pairedClients = try c.decodeIfPresent([PairedClient].self, forKey: .pairedClients) ?? []
+            net = try c.decodeIfPresent(NetState.self, forKey: .net)
+            joinRequests = try c.decodeIfPresent([JoinRequest].self, forKey: .joinRequests) ?? []
         }
     }
 
@@ -117,15 +127,41 @@ public enum Wire {
         }
     }
 
-    public struct PairedClient: Decodable, Sendable {
+    /// The net a device with a daemon is in, as its daemon sees it.
+    public struct NetState: Decodable, Sendable {
+        public let id: String
+        /// The tailnet's MagicDNS domain, like `tail1234.ts.net`.
+        public let domain: String
+        /// Why members can't reach the daemon right now, such as Tailscale being off.
+        public let problem: String?
+    }
+
+    public struct NetMember: Decodable, Sendable {
         public let key: String
         public let name: String
-        public let pairedAtMs: Int64
+        /// Where its daemon listens. Nil for a device without one, like a phone.
+        public let address: String?
+        public let addedAtMs: Int64
 
         enum CodingKeys: String, CodingKey {
-            case key, name
-            case pairedAtMs = "paired_at_ms"
+            case key, name, address
+            case addedAtMs = "added_at_ms"
         }
+    }
+
+    /// A net this phone is in, as the engine knows it.
+    public struct NetView: Decodable, Sendable {
+        public let id: String
+        public let domain: String
+        /// This phone's key in the net.
+        public let key: String
+        public let members: [NetMember]
+    }
+
+    /// A device that brought a join code's secret, waiting for its digits to be typed.
+    public struct JoinRequest: Decodable, Sendable {
+        public let key: String
+        public let name: String
     }
 
     // MARK: The tree
@@ -738,12 +774,16 @@ public enum Wire {
         case conversations([Conversation])
         case imageAdded(id: String)
         case image(data: String, mime: String)
+        /// A code that lets a device ask to join the net until it expires.
+        case joinCode(code: String, expiresAtMs: Int64)
+        case deviceAdded(name: String)
         case done
         case other
 
         enum CodingKeys: String, CodingKey {
             case output, topic, session, terminal, candidates, folders, risk, topics, url, added, skipped, removed
-            case problems, conversations, id, data, mime, profile, workspaces
+            case problems, conversations, id, data, mime, profile, workspaces, code, member
+            case expiresAtMs = "expires_at_ms"
             case workspaceId = "workspace_id"
             case topicId = "topic_id"
         }
@@ -788,6 +828,9 @@ public enum Wire {
             case "conversations": self = .conversations(try c.decode([Conversation].self, forKey: .conversations))
             case "image_added": self = .imageAdded(id: try c.decode(String.self, forKey: .id))
             case "image": self = .image(data: try c.decode(String.self, forKey: .data), mime: try c.decode(String.self, forKey: .mime))
+            case "join_code":
+                self = .joinCode(code: try c.decode(String.self, forKey: .code), expiresAtMs: try c.decode(Int64.self, forKey: .expiresAtMs))
+            case "device_added": self = .deviceAdded(name: try c.decode(NetMember.self, forKey: .member).name)
             case "done": self = .done
             default: self = .other
             }

@@ -11,7 +11,7 @@ We don't care about backwards compatibility, this app is only used by me and i a
 
 A fast desktop and mobile app for running, watching and steering many coding agents in parallel, across your own machines, with no central server. It is a **mouse-first, fully keyboard-usable, highly customizable power user tool**.
 
-Today: daemon, CLI, a first desktop app and a first iOS app, with pairing and remote connections over iroh. The push relay and diffing aren't built.
+Today: daemon, CLI, a first desktop app and a first iOS app, with nets of devices that reach each other over Tailscale. The push relay and diffing aren't built.
 
 ## Interaction rules
 
@@ -19,7 +19,7 @@ Mouse first, keyboard complete. The UI has to explain itself: if an action needs
 
 - **Everything has a place to press.** Every action is a button, a menu item, a row or a settings row, where you'd look for it. Prefer a menu or a control that shows on hover over permanent chrome.
 - **Everything works by keyboard through focus.** Tab and Shift+Tab reach every control in a sensible order, Enter and Space press it, arrows move inside lists, menus and pickers, Esc backs out, and focus is always visible. That's how rare things are reached, like Tab to the effort picker. A list is one Tab stop with arrows inside it, so Tab never walks a hundred rows.
-- **Shortcuts are earned.** Only what's done many times a session in the main loop gets a key: moving between topics and tabs, opening and closing tabs, writing and sending, interrupting, answering an agent, and moving through lists, text and diffs. Choosing a model or effort, pairing, renaming a device or marking everything read gets none.
+- **Shortcuts are earned.** Only what's done many times a session in the main loop gets a key: moving between topics and tabs, opening and closing tabs, writing and sending, interrupting, answering an agent, and moving through lists, text and diffs. Choosing a model or effort, joining a net, renaming a device or marking everything read gets none.
 - **One key per action.** No aliases and no second key that does what another already does, globally or locally. Moving is the one exception: it takes the arrow and Vim's letter for it.
 - **No command palette, and no floating search lists.** Finding things is the UI's job: the sidebar lists topics, menus list actions. Choosing from a few is a submenu or a dropdown. A longer list lives where it belongs, inline: archived topics expand under a workspace's topics, closed workspaces under a device's workspaces, the MCP library under its servers, a diff's files filter in the file list, and importing is a page of its own in the new tab.
 - **Keys are taught where they apply.** Tooltips and menu items name an action's key when it has one. No key chips on rows or buttons, and no line of hints.
@@ -37,6 +37,7 @@ Device -> workspace -> topic -> tabs. A workspace lives on one device. The daemo
 | `crates/protocol` | Types shared by the daemon and `engine` |
 | `crates/daemon` | Runs on each machine, owns its state, spawns agents over ACP |
 | `crates/engine` | Client logic shared by the apps |
+| `crates/net` | Nets: signed member lists, join codes, mutual TLS between members |
 | `crates/cli` | Command-line client |
 | `crates/settings` | Desktop settings |
 | `crates/highlight` | Syntax highlighting |
@@ -49,7 +50,7 @@ Device -> workspace -> topic -> tabs. A workspace lives on one device. The daemo
 ## Invariants
 
 - **Thin clients:** apps render state and send actions. They never touch a socket or talk to an agent. Shared logic goes in `engine`.
-- **Loopback or a paired key:** the daemon's websocket stays on a hardcoded loopback address, and no setting may change it. Remote clients connect only over iroh, and only with a key on the daemon's allowed list. Anything else would effectively be remote code execution.
+- **Loopback or a member key over the tailnet:** the daemon's websocket stays on a hardcoded loopback address, and no setting may change it. Remote clients connect only on the daemon's Tailscale addresses, through mutual TLS with a key that's a member of its net. Nothing tectr runs may be reachable from outside a tailnet. Anything else would effectively be remote code execution.
 - **Speed is a feature:** instant startup, batched per-frame updates, deltas rather than whole transcripts, virtualized transcripts, heavy work off the UI thread.
 - **Tokens:** app code uses tokens, with no raw colors. Edit `design/tokens/*.tokens.json`, never `generated/`, then run `mise run tokens`.
 - **`unsafe`:** forbidden except `color_title_bar`. Ask before adding another.

@@ -1,6 +1,6 @@
 //! The websocket server. Each connection handles its own subscriptions. Loopback
-//! connections arrive over TCP, and paired remote clients over a QUIC stream from
-//! `crate::remote`, with the same protocol on both.
+//! connections arrive over TCP, and the net's members over TLS from `crate::remote`, with
+//! the same protocol on both.
 //!
 //! A session's events can reach a connection from two places: stored history
 //! and the live broadcast. Tracking the last sequence number sent per session
@@ -25,7 +25,7 @@ use futures_util::{FutureExt, SinkExt, StreamExt};
 use protocol::frame::{self, Kind};
 use protocol::liveness::SleepWatch;
 use protocol::{
-    ClientMessage, Command, CommandError, CommandOutput, ErrorCode, MIN_PROTOCOL_VERSION,
+    ClientMessage, Command, CommandError, CommandOutput, MIN_PROTOCOL_VERSION, NetState,
     PROTOCOL_VERSION, ServerMessage, SessionId, StateChange, TerminalId, negotiate_version,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -44,7 +44,7 @@ use crate::terminal::Subscriber;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const REPLAY_PAGE_SIZE: usize = 500;
 
-/// A byte stream a websocket can run over: TCP, or a QUIC stream.
+/// A byte stream a websocket can run over: TCP, or TLS over TCP.
 pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
@@ -55,17 +55,25 @@ type Socket = WebSocketStream<Box<dyn Io>>;
 enum Peer {
     /// A client on this machine.
     Loopback,
-    /// A paired client on another machine, by its public key.
+    /// A member of the net on another machine, by its key.
     Remote { key: String },
 }
 
 impl Peer {
-    /// The client went off the allowed list, so this connection has to end.
-    fn removed_by(&self, change: &StateChange) -> bool {
-        match (self, change) {
-            (Peer::Remote { key }, StateChange::PairedClientRemoved { key: removed }) => {
-                key == removed
+    /// Whether the client may stay connected with the net as it is now.
+    fn allowed(&self, net: Option<&NetState>) -> bool {
+        match self {
+            Peer::Loopback => true,
+            Peer::Remote { key } => {
+                net.is_some_and(|net| net.members.iter().any(|member| &member.key == key))
             }
+        }
+    }
+
+    /// The client went out of the net, so this connection has to end.
+    fn removed_by(&self, change: &StateChange) -> bool {
+        match change {
+            StateChange::NetChanged { net } => !self.allowed(net.as_ref()),
             _ => false,
         }
     }
@@ -126,7 +134,7 @@ async fn serve(core: Arc<Core>, stream: TcpStream) -> Result<()> {
     serve_socket(core, socket, Peer::Loopback).await
 }
 
-/// Serves a paired client on another machine. `crate::remote` has checked its key.
+/// Serves a member on another machine. `crate::remote` has checked its key.
 pub(crate) async fn serve_remote(
     core: Arc<Core>,
     stream: impl Io + 'static,
@@ -180,10 +188,8 @@ async fn serve_socket(core: Arc<Core>, mut socket: Socket, peer: Peer) -> Result
 
     let (state, signals) = core.snapshot_and_subscribe();
     // The key was checked before the handshake, and could have been removed since.
-    if let Peer::Remote { key } = &peer
-        && !state.paired_clients.iter().any(|client| &client.key == key)
-    {
-        bail!("no longer paired");
+    if !peer.allowed(state.net.as_ref()) {
+        bail!("no longer a member");
     }
     send(&mut socket, &ServerMessage::Snapshot { state }).await?;
 
@@ -276,20 +282,17 @@ impl Connection {
             Incoming::Alive
             | Incoming::Message(ClientMessage::Hello { .. } | ClientMessage::Unknown) => {}
             Incoming::Frame(data) => self.frame(&data),
-            Incoming::Message(ClientMessage::Request { id, command })
-                if self.peer != Peer::Loopback
-                    && matches!(
-                        command,
-                        Command::StartPairing
-                            | Command::ConfirmPairing { .. }
-                            | Command::CancelPairing
-                    ) =>
-            {
-                let refusal = CommandError {
-                    code: ErrorCode::InvalidInput,
-                    message: "pairing only happens on the device itself".to_owned(),
+            Incoming::Message(ClientMessage::Request {
+                id,
+                command: Command::ConfirmDevice { digits },
+            }) => {
+                // The member whose client typed the digits is the one who approved.
+                let approver = match &self.peer {
+                    Peer::Loopback => None,
+                    Peer::Remote { key } => key.parse().ok(),
                 };
-                self.send_response(id, Err(refusal)).await?;
+                let result = self.core.confirm_device(&digits, approver);
+                self.send_response(id, result).await?;
             }
             Incoming::Message(ClientMessage::Request { id, command }) => {
                 // Commands such as creating a worktree take time, and the
@@ -389,7 +392,7 @@ impl Connection {
         match signal {
             Signal::State(change) => {
                 if self.peer.removed_by(&change) {
-                    bail!("no longer paired");
+                    bail!("no longer a member");
                 }
                 let change = (*change).clone();
                 send(&mut self.socket, &ServerMessage::StateChanged { change }).await
@@ -418,10 +421,8 @@ impl Connection {
         tracing::debug!("a client fell behind, resynchronizing");
         let (state, signals) = self.core.snapshot_and_subscribe();
         // A removal could be among the changes this client missed.
-        if let Peer::Remote { key } = &self.peer
-            && !state.paired_clients.iter().any(|client| &client.key == key)
-        {
-            bail!("no longer paired");
+        if !self.peer.allowed(state.net.as_ref()) {
+            bail!("no longer a member");
         }
         self.signals = signals;
         send(&mut self.socket, &ServerMessage::Snapshot { state }).await?;

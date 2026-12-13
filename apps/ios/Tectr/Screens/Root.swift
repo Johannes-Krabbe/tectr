@@ -8,7 +8,7 @@ enum AppSheet: Identifiable, Hashable {
     case workspaceMcp(Workspace.ID)
     case archived
     case settings
-    case addDevice
+    case joinNet
 
     var id: Self { self }
 }
@@ -65,8 +65,8 @@ struct RootView: View {
                     ArchivedTopicsSheet()
                 case .settings:
                     SettingsSheet()
-                case .addDevice:
-                    NavigationStack { AddDeviceView() }
+                case .joinNet:
+                    NavigationStack { JoinNetView() }
                 }
             }
             .toasts()
@@ -108,7 +108,7 @@ struct HomeView: View {
                 ContentUnavailableView {
                     Label("No devices yet", systemImage: "laptopcomputer")
                 } actions: {
-                    Button("Pair a device") { sheet = .addDevice }
+                    Button("Join a net") { sheet = .joinNet }
                         .buttonStyle(.glassProminent)
                         .tint(ThemeColor.accentSolid)
                 }
@@ -243,7 +243,7 @@ struct HomeView: View {
             store.markAllRead()
         case .archived: sheet = .archived
         case .reconnect: Task { await reconnect() }
-        case .addDevice: sheet = .addDevice
+        case .joinNet: sheet = .joinNet
         case .settings: sheet = .settings
         }
     }
@@ -260,7 +260,7 @@ struct HomeView: View {
 
 /// What isn't about one topic. Only what would do something right now is there.
 enum AppAction: CaseIterable, Identifiable {
-    case newTopic, addWorkspace, nextRequest, markAllRead, archived, reconnect, addDevice, settings
+    case newTopic, addWorkspace, nextRequest, markAllRead, archived, reconnect, joinNet, settings
 
     var id: Self { self }
 
@@ -272,7 +272,7 @@ enum AppAction: CaseIterable, Identifiable {
         case .markAllRead: "Mark every topic read"
         case .archived: "Restore an archived topic"
         case .reconnect: "Reconnect"
-        case .addDevice: "Add a device"
+        case .joinNet: "Join a net"
         case .settings: "Settings"
         }
     }
@@ -285,7 +285,7 @@ enum AppAction: CaseIterable, Identifiable {
         case .markAllRead: "checkmark.circle"
         case .archived: "archivebox"
         case .reconnect: "arrow.clockwise"
-        case .addDevice: "laptopcomputer.and.iphone"
+        case .joinNet: "laptopcomputer.and.iphone"
         case .settings: "gearshape"
         }
     }
@@ -316,7 +316,7 @@ struct AppMenuItems: View {
         }
         Section {
             item(.reconnect)
-            item(.addDevice)
+            item(.joinNet)
         }
     }
 

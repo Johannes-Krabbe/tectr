@@ -8,10 +8,9 @@ use anyhow::{Context, Result};
 use protocol::{
     AgentCommand, Approval, ApprovalId, ArchivedTopic, ClosedWorkspace, DaemonState,
     DeviceSettings, Diff, DiffId, DiffScope, ImageId, Machine, MachineId, McpProfileId, McpServer,
-    McpServerId, PairedClient, PermissionMode, PromptImage, Provider, Question, QuestionId,
-    Session, SessionEvent, SessionEventKind, SessionId, SessionRef, SessionStatus, Terminal,
-    TerminalId, TerminalStatus, Topic, TopicId, Workspace, WorkspaceId, WorkspaceMcp, Worktree,
-    WorktreeId,
+    McpServerId, PermissionMode, PromptImage, Provider, Question, QuestionId, Session,
+    SessionEvent, SessionEventKind, SessionId, SessionRef, SessionStatus, Terminal, TerminalId,
+    TerminalStatus, Topic, TopicId, Workspace, WorkspaceId, WorkspaceMcp, Worktree, WorktreeId,
 };
 
 use crate::acp::ForkPoint;
@@ -178,6 +177,13 @@ const MIGRATIONS: &[&str] = &[
         question TEXT NOT NULL
     );
 ",
+    // Pairing gave way to nets, which everyone joins afresh. The net's key isn't here: it
+    // lives in a file of its own, which this machine's clients read too.
+    "
+    DROP TABLE paired_clients;
+    DELETE FROM meta WHERE key = 'remote_key';
+    CREATE TABLE net_entries (entry TEXT PRIMARY KEY);
+",
 ];
 
 pub struct Store {
@@ -225,42 +231,37 @@ impl Store {
         Ok(MachineId(id))
     }
 
-    /// The secret half of the key this daemon is reached by over iroh, made the first
-    /// time something asks. It's what a paired client checks it's talking to.
-    pub fn remote_key(&self, generate: impl FnOnce() -> String) -> Result<String> {
-        let existing: Option<String> = self
+    /// The ID of the net this device is in, and its entries.
+    pub fn net(&self) -> Result<Option<(String, Vec<String>)>> {
+        let id: Option<String> = self
             .conn
-            .query_row("SELECT value FROM meta WHERE key = 'remote_key'", [], |r| {
+            .query_row("SELECT value FROM meta WHERE key = 'net_id'", [], |r| {
                 r.get(0)
             })
             .optional()?;
-        if let Some(key) = existing {
-            return Ok(key);
+        let Some(id) = id else { return Ok(None) };
+        let entries = self.collect("SELECT entry FROM net_entries ORDER BY rowid", [], |row| {
+            row.get(0)
+        })?;
+        Ok(Some((id, entries)))
+    }
+
+    /// Replaces the net and its entries, or forgets both.
+    pub fn save_net(&mut self, net: Option<(&str, &[String])>) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM net_entries", [])?;
+        tx.execute("DELETE FROM meta WHERE key = 'net_id'", [])?;
+        if let Some((id, entries)) = net {
+            tx.execute("INSERT INTO meta (key, value) VALUES ('net_id', ?1)", [id])?;
+            for entry in entries {
+                tx.execute(
+                    "INSERT OR IGNORE INTO net_entries (entry) VALUES (?1)",
+                    [entry],
+                )?;
+            }
         }
-        let key = generate();
-        self.conn.execute(
-            "INSERT INTO meta (key, value) VALUES ('remote_key', ?1)",
-            [&key],
-        )?;
-        Ok(key)
-    }
-
-    pub fn insert_paired_client(&self, client: &PairedClient) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO paired_clients (key, name, paired_at_ms) VALUES (?1, ?2, ?3)
-             ON CONFLICT (key) DO UPDATE SET name = excluded.name,
-                 paired_at_ms = excluded.paired_at_ms",
-            params![client.key, client.name, client.paired_at_ms],
-        )?;
+        tx.commit()?;
         Ok(())
-    }
-
-    /// Whether there was one to remove.
-    pub fn delete_paired_client(&self, key: &str) -> Result<bool> {
-        Ok(self
-            .conn
-            .execute("DELETE FROM paired_clients WHERE key = ?1", [key])?
-            > 0)
     }
 
     /// The name someone gave this machine, if they did.
@@ -334,19 +335,10 @@ impl Store {
                 .iter()
                 .filter_map(|server| serde_json::from_str(server).ok())
                 .collect(),
-            paired_clients: self.collect(
-                "SELECT key, name, paired_at_ms FROM paired_clients ORDER BY rowid",
-                [],
-                |row| {
-                    Ok(PairedClient {
-                        key: row.get(0)?,
-                        name: row.get(1)?,
-                        paired_at_ms: row.get(2)?,
-                    })
-                },
-            )?,
-            // Only a running daemon has clients waiting.
-            pairing_requests: Vec::new(),
+            // The core fills these in: the net needs its key, and only a running daemon
+            // has devices waiting.
+            net: None,
+            join_requests: Vec::new(),
             clones: Vec::new(),
         })
     }
@@ -1414,37 +1406,19 @@ mod tests {
     }
 
     #[test]
-    fn paired_clients_and_the_remote_key_survive_a_restart() {
+    fn the_net_survives_a_restart_until_it_is_forgotten() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tectr.db");
-        let client = PairedClient {
-            key: "k".into(),
-            name: "Laptop".into(),
-            paired_at_ms: 5,
-        };
+        let entries = vec!["a".to_owned(), "b".to_owned()];
         {
-            let store = Store::open(&path).unwrap();
-            assert_eq!(store.remote_key(|| "secret".into()).unwrap(), "secret");
-            store.insert_paired_client(&client).unwrap();
+            let mut store = Store::open(&path).unwrap();
+            assert_eq!(store.net().unwrap(), None);
+            store.save_net(Some(("id", &entries))).unwrap();
         }
-        let store = Store::open(&path).unwrap();
-        assert_eq!(
-            store
-                .remote_key(|| unreachable!("the key is kept"))
-                .unwrap(),
-            "secret"
-        );
-        let state = store.load_state(machine()).unwrap();
-        assert_eq!(state.paired_clients, vec![client]);
-        assert!(store.delete_paired_client("k").unwrap());
-        assert!(!store.delete_paired_client("k").unwrap());
-        assert!(
-            store
-                .load_state(machine())
-                .unwrap()
-                .paired_clients
-                .is_empty()
-        );
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.net().unwrap(), Some(("id".to_owned(), entries)));
+        store.save_net(None).unwrap();
+        assert_eq!(store.net().unwrap(), None);
     }
 
     #[test]
