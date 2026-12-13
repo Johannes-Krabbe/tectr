@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds tectr for release on this Mac, and with `publish`, ships it through
-# GitHub Releases to the Homebrew tap. Everything runs locally, so releases cost
-# no CI minutes.
+# GitHub Releases to the Homebrew tap and install.sh. Everything runs locally,
+# so releases cost no CI minutes. The Linux daemon is cross-built with zig.
 #
 #   scripts/release.sh build            build and package the current version
 #   scripts/release.sh publish 0.2.0    bump, build, tag, push, release, update the cask
@@ -10,6 +10,13 @@ set -euo pipefail
 REPO="Johannes-Krabbe/tectr"
 TAP="johannes-krabbe/tap"
 RELEASE_PORT=7767
+# Linking against glibc 2.28 runs on Ubuntu 20.04, Debian 10 and anything newer, Arch
+# included. Rust target -> the name install.sh asks for.
+LINUX_TARGETS=(
+  "x86_64-unknown-linux-gnu:linux_x86_64"
+  "aarch64-unknown-linux-gnu:linux_arm64"
+)
+GLIBC=2.28
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
@@ -26,6 +33,17 @@ current_version() {
 
 tarball_for() {
   echo "$dist/tectr_$1_darwin_arm64.tar.gz"
+}
+
+# The CLI and daemon alone, which install.sh fetches. Keep the name in step with it.
+daemon_tarball_for() {
+  echo "$dist/tectr-daemon_$1_$2.tar.gz"
+}
+
+# Packs a folder's tectr and tectr-daemon for install.sh.
+pack_daemon() {
+  local from="$1" version="$2" platform="$3"
+  tar -czf "$(daemon_tarball_for "$version" "$platform")" -C "$from" tectr tectr-daemon
 }
 
 build() {
@@ -56,6 +74,10 @@ build() {
   chmod +x "$shim/actool"
   PATH="$shim:$PATH" pnpm --dir apps/dsk tauri build
   cargo build --release --locked -p daemon -p cli
+  local entry
+  for entry in "${LINUX_TARGETS[@]}"; do
+    cargo zigbuild --release --locked -p daemon -p cli --target "${entry%%:*}.$GLIBC"
+  done
 
   # A dev build would quietly use the dev port and data, so check before shipping.
   target/release/tectr-daemon --help | grep -q "default: $RELEASE_PORT" ||
@@ -68,7 +90,14 @@ build() {
   cp -R target/release/bundle/macos/tectr.app "$dist/stage/"
   cp target/release/tectr target/release/tectr-daemon "$dist/stage/"
   tar -czf "$(tarball_for "$version")" -C "$dist/stage" tectr.app tectr tectr-daemon
-  echo "Built $(tarball_for "$version")"
+  pack_daemon target/release "$version" darwin_arm64
+  for entry in "${LINUX_TARGETS[@]}"; do
+    pack_daemon "target/${entry%%:*}/release" "$version" "${entry#*:}"
+  done
+  # install.sh checks its download against this.
+  (cd "$dist" && shasum -a 256 -- *.tar.gz >SHA256SUMS)
+  echo "Built:"
+  ls -1 "$dist"/*.tar.gz "$dist/SHA256SUMS"
 }
 
 publish() {
@@ -103,7 +132,7 @@ publish() {
   git diff --cached --quiet || git commit --quiet -m "Release $tag"
   git tag -a "$tag" -m "$tag"
   git push --quiet origin main "$tag"
-  gh release create "$tag" "$tarball" --repo "$REPO" --title "$tag" --generate-notes
+  gh release create "$tag" "$dist"/*.tar.gz "$dist/SHA256SUMS" --repo "$REPO" --title "$tag" --generate-notes
 
   sed -e "s/@VERSION@/$version/" -e "s/@SHA256@/$sha/" packaging/homebrew/tectr.rb \
     >"$tap_dir/Casks/tectr.rb"

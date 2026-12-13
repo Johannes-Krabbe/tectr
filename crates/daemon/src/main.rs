@@ -21,7 +21,7 @@ struct Args {
     #[arg(long = "agent", value_name = "NAME=COMMAND")]
     agents: Vec<String>,
 
-    /// Start over with the environment of your login shell, for when launchd or
+    /// Start over with the environment of your login shell, for when a service manager or
     /// the Dock starts the daemon with a bare PATH that wouldn't find your agents.
     #[cfg(unix)]
     #[arg(long)]
@@ -42,7 +42,7 @@ fn main() -> Result<()> {
 #[tokio::main]
 async fn run() -> Result<()> {
     tracing_subscriber::fmt()
-        // launchd writes this to a log file, where color codes are noise.
+        // launchd and systemd write this to a log, where color codes are noise.
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -100,7 +100,7 @@ fn cli_beside_daemon() -> Option<PathBuf> {
     None
 }
 
-/// Ctrl-C in a terminal, or SIGTERM from launchd when the service stops or is upgraded.
+/// Ctrl-C in a terminal, or SIGTERM from launchd or systemd when the service stops or is upgraded.
 async fn wait_for_stop() -> Result<()> {
     #[cfg(unix)]
     {

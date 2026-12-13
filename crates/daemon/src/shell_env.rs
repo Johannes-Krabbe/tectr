@@ -74,12 +74,17 @@ fn parse(stdout: &[u8]) -> Result<BTreeMap<OsString, OsString>> {
     Ok(vars)
 }
 
-/// The person's shell, falling back to the macOS default when launchd doesn't
-/// say.
+/// The person's shell, falling back to the system's default when the service
+/// manager doesn't say. systemd does for user services; launchd may not.
 pub fn login_shell() -> OsString {
+    let fallback = if cfg!(target_os = "macos") {
+        "/bin/zsh"
+    } else {
+        "/bin/bash"
+    };
     std::env::var_os("SHELL")
         .filter(|shell| !shell.as_bytes().is_empty())
-        .unwrap_or_else(|| "/bin/zsh".into())
+        .unwrap_or_else(|| fallback.into())
 }
 
 #[cfg(test)]

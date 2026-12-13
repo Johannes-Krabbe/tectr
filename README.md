@@ -14,6 +14,8 @@ Today this is a daemon, a command-line client, a first version of the desktop ap
 
 ## Install
 
+### The app, on a Mac
+
 On an Apple Silicon Mac:
 
 ```sh
@@ -22,6 +24,50 @@ brew install --cask johannes-krabbe/tap/tectr
 ```
 
 This installs the app, the `tectr` CLI and `tectr-daemon`, and runs the daemon as a LaunchAgent, so it starts at login and keeps agents running when the app is closed. While an agent works it also keeps the Mac from idle sleeping, so locking the screen doesn't pause it (closing the lid still does). Turn that off in the device's settings or with `tectr keep-awake off`. `brew upgrade --cask tectr` restarts it on the new version. Its log is `~/Library/Logs/tectr/daemon.log`. It reads your login shell's PATH, so agents installed through nvm or into `~/.local/bin` are found. Claude Code sessions need Node 22 or newer.
+
+### Only the daemon, on Linux or a Mac
+
+For a server or any other machine your devices should reach, on Ubuntu 20.04 or newer, Arch, other Linux with glibc 2.28 or newer (x86_64 or arm64), or an Apple Silicon Mac:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Johannes-Krabbe/tectr/main/install.sh | sh
+```
+
+It downloads the latest release's `tectr` CLI and `tectr-daemon` into `~/.local/bin`, checks them against the release's checksums, and runs the daemon as a service under your user: a systemd user unit, `tectr-daemon.service`, on Linux, and the same LaunchAgent as the cask on a Mac. On Linux it also turns on lingering, asking for sudo if it has to, so the daemon starts at boot and keeps running after you log out. Run it again to update. `TECTR_VERSION=0.9.0` installs a given version, `TECTR_BIN_DIR` puts the binaries elsewhere, and ending the line with `sh -s -- --uninstall` instead of `sh` removes the service and binaries but keeps your data. Logs are in `journalctl --user -u tectr-daemon` on Linux. `tectr restart` works on both. Keeping the machine awake while an agent works is only on macOS.
+
+Then put the machine in your net: run `tectr net add` on a device that's in it, and `tectr net join <code>` on the new machine.
+
+### Dependencies
+
+Every machine that runs a daemon needs Git, Node 22 or newer for Claude Code sessions, and Tailscale, logged in to the same tailnet as your other devices with MagicDNS on (the default). Claude Code also needs a login: install it and run `claude` once. On a server without a browser it prints a link to open on another device.
+
+Ubuntu or Debian (apt). Ubuntu's own Node package can be older than 22, so this takes it from NodeSource:
+
+```sh
+sudo apt update && sudo apt install -y git curl
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+sudo apt install -y nodejs
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo tailscale up
+curl -fsSL https://claude.ai/install.sh | bash
+```
+
+Arch (pacman):
+
+```sh
+sudo pacman -S --needed git nodejs npm tailscale
+sudo systemctl enable --now tailscaled
+sudo tailscale up
+curl -fsSL https://claude.ai/install.sh | bash
+```
+
+macOS (Homebrew), then log in to Tailscale from its menu bar icon:
+
+```sh
+brew install git node
+brew install --cask tailscale-app
+curl -fsSL https://claude.ai/install.sh | bash
+```
 
 ## Requirements
 
@@ -193,7 +239,7 @@ To start topics from the app, add a provider first: hover a device in the sideba
 
 ## Release
 
-Releases are built and published from this Mac, not CI. `mise run release:build` builds and packages into `target/release-dist` without publishing. `mise run release 0.2.0` bumps the version, builds, tags, pushes, creates the GitHub release and updates the cask in `johannes-krabbe/homebrew-tap`. Edit the cask in `packaging/homebrew/tectr.rb`, not in the tap.
+Releases are built and published from this Mac, not CI. `mise run release:build` builds and packages into `target/release-dist` without publishing: the app for the cask, the CLI and daemon alone for macOS and for Linux on x86_64 and arm64, which `cargo zigbuild` cross-builds against glibc 2.28, and `SHA256SUMS`, which `install.sh` checks downloads against. `mise run release 0.2.0` bumps the version, builds, tags, pushes, creates the GitHub release and updates the cask in `johannes-krabbe/homebrew-tap`. Edit the cask in `packaging/homebrew/tectr.rb`, not in the tap. `install.sh` installs from the latest GitHub release, so it reaches people as soon as it's on main.
 
 ## iOS app
 

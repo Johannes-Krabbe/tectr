@@ -7,6 +7,8 @@ pnpm = "11.28.9"
 xcodegen = "2.46.0"
 # Prunes stale build artifacts, which cargo never deletes on its own.
 "cargo:cargo-sweep" = "0.8.0"
+# Builds the Linux daemon on this Mac, linking with zig against an old glibc.
+"github:rust-cross/cargo-zigbuild" = "0.25.0"
 
 [tasks.test]
 depends = ["clean"]
