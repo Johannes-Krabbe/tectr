@@ -47,7 +47,7 @@ toml_edit.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-tungstenite.workspace = true
 net.workspace = true
-# Parses the timestamps in Claude Code and Codex conversations.
+# Parses the timestamps in imported agent conversations.
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true

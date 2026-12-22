@@ -104,7 +104,7 @@ export function NewTab({
   onState: (state: NewTabState) => void;
   /** Opens the agent, terminal or diff in the new tab's place. */
   onChoose: (choice: TabChoice) => void;
-  /** Carries on a Claude Code or Codex conversation here, chosen in the tab. */
+  /** Carries on an agent's own conversation here, chosen in the tab. */
   onImport: (agent: string, id: string) => void;
 }) {
   if (state.importing) {

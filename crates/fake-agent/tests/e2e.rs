@@ -4205,11 +4205,7 @@ async fn an_imported_conversation_shows_its_history_and_carries_on_where_it_was(
     )]);
     config.mcp_home = daemon::ConfigHome {
         home: Some(home),
-        codex_home: None,
-        xdg_config: None,
-        opencode_config: None,
-        opencode_content: None,
-        claude_code: None,
+        ..daemon::ConfigHome::default()
     };
     let daemon = Daemon::start(config).await.unwrap();
     let engine = connect(&daemon).await;
@@ -4287,6 +4283,124 @@ async fn an_imported_conversation_shows_its_history_and_carries_on_where_it_was(
         said[2].contains(&format!("resumed=true session={id}")),
         "{said:?}"
     );
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_conversations_import_branch_and_receive_meta_system_prompt() {
+    let fixture = Fixture::new();
+    let home = fixture.root.join("home");
+    let agy = home.join(".gemini/antigravity-cli");
+    let id = "11111111-2222-3333-4444-555555555555";
+    let logs = agy.join(format!("brain/{id}/.system_generated/logs"));
+    std::fs::create_dir_all(&logs).unwrap();
+    let conn = rusqlite::Connection::open(agy.join("conversation_summaries.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE conversation_summaries (
+            conversation_id text PRIMARY KEY,
+            title text NOT NULL DEFAULT '',
+            preview text NOT NULL DEFAULT '',
+            step_count integer NOT NULL DEFAULT 0,
+            last_modified_time datetime NOT NULL,
+            workspace_uris text NOT NULL,
+            parent_conversation_id text NOT NULL DEFAULT '',
+            nesting_depth integer NOT NULL DEFAULT 0
+        );",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, 'Antigravity fix', 'Fix it', 2, '2026-12-22 20:43:33+00:00', '[\"file:///elsewhere\"]', '', 0)",
+        [id],
+    )
+    .unwrap();
+    let transcript = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-22T20:41:39Z","content":"<USER_REQUEST>\nFix the bug\n</USER_REQUEST>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-22T20:41:41Z","content":"Fixed in Antigravity."}"#;
+    std::fs::write(logs.join("transcript.jsonl"), transcript).unwrap();
+
+    let cli = fixture.root.join("tectr-cli");
+    std::fs::write(&cli, "").unwrap();
+    let mut config = fixture.config("d", 0);
+    config.cli = Some(cli);
+    config.agents = BTreeMap::from([(
+        "antigravity".to_owned(),
+        AgentLauncher::Command {
+            program: env!("CARGO_BIN_EXE_fake-agent").into(),
+            args: vec!["--antigravity-system-prompt".to_owned()],
+        },
+    )]);
+    config.mcp_home = daemon::ConfigHome {
+        home: Some(home),
+        ..daemon::ConfigHome::default()
+    };
+    let daemon = Daemon::start(config).await.unwrap();
+    let engine = connect(&daemon).await;
+    let machine = daemon.machine_id().clone();
+
+    let provider = add_provider(&engine, &machine, "antigravity").await;
+    assert!(provider.can_fork);
+    let listed = match engine
+        .request(&machine, Command::ListConversations)
+        .await
+        .unwrap()
+    {
+        CommandOutput::Conversations { conversations } => conversations,
+        other => panic!("unexpected output {other:?}"),
+    };
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].agent, "antigravity");
+    assert_eq!(listed[0].title, "Antigravity fix");
+
+    let topic = add_unnamed_topic(&engine, &machine, &fixture.repo).await;
+    let imported = match engine
+        .request(
+            &machine,
+            Command::ImportConversation {
+                topic_id: topic.id.clone(),
+                agent: "antigravity".to_owned(),
+                id: id.to_owned(),
+            },
+        )
+        .await
+        .unwrap()
+    {
+        CommandOutput::Session { session, .. } => session,
+        other => panic!("unexpected output {other:?}"),
+    };
+    let session = SessionRef {
+        machine_id: machine.clone(),
+        session_id: imported.id,
+    };
+    engine.open_session(&session);
+    wait_for("imported Antigravity transcript", || {
+        (agent_text(&engine, &session) == ["Fixed in Antigravity."]).then_some(())
+    })
+    .await;
+
+    // Imported Antigravity answers carry `step-<index>`, so they can be branched right away.
+    let ends = answer_ends(&engine, &session);
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0].1.as_deref(), Some("step-1"));
+    let branched = fork(&engine, &session, Some(ends[0].0)).await.unwrap();
+    let branch_ref = SessionRef {
+        machine_id: machine.clone(),
+        session_id: branched.id,
+    };
+    engine.open_session(&branch_ref);
+    wait_for_status(&engine, &branch_ref, SessionStatus::Ready).await;
+
+    // Antigravity receives tectr's instructions via `_meta.antigravity.systemPrompt.append`.
+    prompt(&engine, &branch_ref, "context").await.unwrap();
+    wait_for_status(&engine, &branch_ref, SessionStatus::Done).await;
+    let context_reply = agent_text(&engine, &branch_ref).join("\n");
+    assert!(
+        context_reply.contains("You are running inside tectr"),
+        "{context_reply}"
+    );
+    prompt(&engine, &branch_ref, "whoami").await.unwrap();
+    wait_for_status(&engine, &branch_ref, SessionStatus::Done).await;
+    let whoami = agent_text(&engine, &branch_ref).join("\n");
+    assert!(whoami.contains(&format!("forked={id}@step-1")), "{whoami}");
+
     daemon.shutdown().await;
 }
 

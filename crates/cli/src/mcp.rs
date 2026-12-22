@@ -82,7 +82,7 @@ pub enum McpCmd {
     Login(Which),
     /// Forget a profile's login.
     Logout(Which),
-    /// Copy the servers configured for Claude Code, Codex and OpenCode on the device.
+    /// Copy the servers configured for Claude Code, Codex, OpenCode and Antigravity on the device.
     Import {
         /// The machine to import on, by name or ID prefix. Needed only with more than one
         /// daemon.

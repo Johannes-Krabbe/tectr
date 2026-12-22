@@ -116,7 +116,8 @@ export function requestHead(tool: ToolCallPatch, folder: string | undefined): Re
   const input = inputSummary(tool);
   const title = tool.title?.trim() || null;
   if (input?.kind === "command") {
-    const description = stringField(tool.input, "description");
+    const description =
+      stringField(tool.input, "description") ?? stringField(tool.input, "toolSummary");
     if (description) return { kind: "text", text: description };
     // Some agents title a command with the command itself, which the details already show.
     const bare = title?.replace(/^`+|`+$/g, "").trim();
@@ -142,11 +143,11 @@ export function inputSummary(
   const input = tool.input;
   if (input === null || typeof input !== "object") return null;
   const field = (key: string) => stringField(input, key);
-  const command = field("command");
+  const command = field("command") ?? field("CommandLine");
   if (command) return { kind: "command", text: command };
   const plan = field("plan");
   if (plan) return { kind: "markdown", text: plan };
-  const path = field("file_path") ?? field("path") ?? field("notebook_path");
+  const path = field("file_path") ?? field("path") ?? field("notebook_path") ?? field("Path");
   if (path) return { kind: "path", text: path };
   const json = JSON.stringify(input, null, 2);
   return json.length <= 600 && json !== "{}" ? { kind: "json", text: json } : null;

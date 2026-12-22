@@ -43,6 +43,8 @@ pub enum AgentLauncher {
     CodexAdapter,
     /// OpenCode speaks ACP itself, through `opencode acp`.
     OpenCode,
+    /// Antigravity speaks ACP itself, through `agy acp`.
+    Antigravity,
     /// Any other command that speaks ACP on stdio.
     Command { program: PathBuf, args: Vec<String> },
 }
@@ -52,6 +54,7 @@ pub fn default_agents() -> BTreeMap<String, AgentLauncher> {
         ("claude".to_owned(), AgentLauncher::ClaudeAdapter),
         ("codex".to_owned(), AgentLauncher::CodexAdapter),
         ("opencode".to_owned(), AgentLauncher::OpenCode),
+        ("antigravity".to_owned(), AgentLauncher::Antigravity),
     ])
 }
 
@@ -62,6 +65,7 @@ impl AgentLauncher {
         match self {
             Self::Command { program, args } => Ok((program.clone(), args.clone())),
             Self::OpenCode => Ok((PathBuf::from("opencode"), vec!["acp".to_owned()])),
+            Self::Antigravity => Ok((PathBuf::from("agy"), vec!["acp".to_owned()])),
             Self::CodexAdapter => Ok((install_adapter(data_dir, &CODEX_ADAPTER).await?, vec![])),
             Self::ClaudeAdapter => {
                 check_node().await?;
@@ -77,6 +81,7 @@ impl AgentLauncher {
             Self::ClaudeAdapter => "Claude Code".to_owned(),
             Self::CodexAdapter => "Codex".to_owned(),
             Self::OpenCode => "OpenCode".to_owned(),
+            Self::Antigravity => "Antigravity".to_owned(),
             Self::Command { .. } => agent.to_owned(),
         }
     }
@@ -95,6 +100,7 @@ impl AgentLauncher {
         match self {
             Self::Command { .. } => None,
             Self::OpenCode => not_installed("opencode", "OpenCode"),
+            Self::Antigravity => not_installed("agy", "Antigravity"),
             Self::CodexAdapter => {
                 not_installed("codex", "Codex").or_else(|| not_installed("npm", "npm"))
             }
@@ -120,6 +126,12 @@ impl AgentLauncher {
             (Self::OpenCode, PermissionMode::Auto) => Some("build"),
             (Self::OpenCode, PermissionMode::Plan) => Some("plan"),
             (Self::OpenCode, _) => None,
+            // Antigravity's ACP server has four runtime modes and no runtime bypass mode.
+            (Self::Antigravity, PermissionMode::Manual) => Some("default"),
+            (Self::Antigravity, PermissionMode::AcceptEdits) => Some("accept-edits"),
+            (Self::Antigravity, PermissionMode::Auto) => Some("auto"),
+            (Self::Antigravity, PermissionMode::Plan) => Some("plan"),
+            (Self::Antigravity, _) => None,
             (_, PermissionMode::Manual) => Some("default"),
             (_, PermissionMode::AcceptEdits) => Some("acceptEdits"),
             (_, PermissionMode::Auto) => Some("auto"),
@@ -298,5 +310,32 @@ mod tests {
             None
         );
         assert_eq!(AgentLauncher::OpenCode.mode_id(PermissionMode::Yolo), None);
+
+        // Antigravity has four runtime modes and no runtime bypass mode.
+        assert_eq!(
+            AgentLauncher::Antigravity.mode_id(PermissionMode::Manual),
+            Some("default")
+        );
+        assert_eq!(
+            AgentLauncher::Antigravity.mode_id(PermissionMode::AcceptEdits),
+            Some("accept-edits")
+        );
+        assert_eq!(
+            AgentLauncher::Antigravity.mode_id(PermissionMode::Auto),
+            Some("auto")
+        );
+        assert_eq!(
+            AgentLauncher::Antigravity.mode_id(PermissionMode::Plan),
+            Some("plan")
+        );
+        assert_eq!(
+            AgentLauncher::Antigravity.mode_id(PermissionMode::Yolo),
+            None
+        );
+        assert_eq!(
+            AgentLauncher::Antigravity.mode_for_id("accept-edits"),
+            Some(PermissionMode::AcceptEdits)
+        );
+        assert_eq!(AgentLauncher::Antigravity.mode_for_id("acceptEdits"), None);
     }
 }

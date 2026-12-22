@@ -245,6 +245,7 @@ async fn drive(
         &spawn.mcp,
         &spawn.connectors,
         core.config_home(),
+        core.data_dir(),
     );
     isolation.env.extend(spawn.context.env.iter().cloned());
     // Codex has no system prompt over ACP, but takes developer instructions from its config,
@@ -366,10 +367,9 @@ async fn drive(
                 .block_task()
                 .await?;
             let servers = acp_servers(core, &id, &spawn.mcp, &init);
-            let meta = isolation.meta.clone();
-            let prompt = system_prompt(&spawn, &init);
+            let opening = session_opening(&spawn, &init, servers, isolation.meta.clone());
             let mut agent_session =
-                open_session(core, &spawn, &connection, &init, Opening { servers, meta, prompt }, &updates)
+                open_session(core, &spawn, &connection, &init, opening, &updates)
                 .await
                 .map_err(|error| acp_error(&format!("{error:#}")))?;
 
@@ -842,17 +842,67 @@ async fn open_session(
     Ok(session)
 }
 
-/// The instructions as an addition to the agent's own system prompt, for an agent that takes
-/// one. Codex gets them through its config instead.
-fn system_prompt(spawn: &AgentSpawn, init: &InitializeResponse) -> Option<SystemPrompt> {
-    let text = spawn.context.instructions.clone()?;
-    let offered = init
-        .agent_capabilities
-        .session_capabilities
-        .system_prompt
-        .is_some();
-    (offered && !matches!(spawn.launcher, AgentLauncher::CodexAdapter))
-        .then(|| SystemPrompt::new(vec![ContentBlock::Text(TextContent::new(text))]))
+/// Prepares the MCP servers, `_meta`, and system prompt addition for opening a session.
+/// Agents receive tectr's instructions whichever way they advertise: standard ACP
+/// `systemPrompt`, Antigravity's `_meta.antigravity.systemPrompt.append`, or (for Codex, set
+/// before launch) its `-c developer_instructions=...` flag.
+fn session_opening(
+    spawn: &AgentSpawn,
+    init: &InitializeResponse,
+    servers: Vec<McpServer>,
+    mut meta: Option<Meta>,
+) -> Opening {
+    let mut prompt = None;
+    if let Some(text) = &spawn.context.instructions
+        && !matches!(spawn.launcher, AgentLauncher::CodexAdapter)
+    {
+        if init
+            .agent_capabilities
+            .session_capabilities
+            .system_prompt
+            .is_some()
+        {
+            prompt = Some(SystemPrompt::new(vec![ContentBlock::Text(
+                TextContent::new(text.clone()),
+            )]));
+        } else if supports_antigravity_system_prompt(init) {
+            meta = Some(with_antigravity_system_prompt(meta, text));
+        }
+    }
+    Opening {
+        servers,
+        meta,
+        prompt,
+    }
+}
+
+fn supports_antigravity_system_prompt(init: &InitializeResponse) -> bool {
+    init.agent_capabilities
+        .meta
+        .as_ref()
+        .and_then(|meta| {
+            meta.get("antigravity")?
+                .get("systemPrompt")?
+                .get("append")?
+                .as_bool()
+        })
+        .unwrap_or(false)
+}
+
+fn with_antigravity_system_prompt(meta: Option<Meta>, text: &str) -> Meta {
+    let mut meta = meta.unwrap_or_default();
+    let antigravity = meta
+        .entry("antigravity".to_owned())
+        .or_insert_with(|| json!({}));
+    if let Some(antigravity) = antigravity.as_object_mut() {
+        let system_prompt = antigravity
+            .entry("systemPrompt".to_owned())
+            .or_insert_with(|| json!({}));
+        if let Some(system_prompt) = system_prompt.as_object_mut() {
+            system_prompt.insert("append".to_owned(), Value::String(text.to_owned()));
+        }
+    }
+    meta
 }
 
 /// A TOML string, as Codex's `-c` reads values. JSON's escapes are all valid in TOML.
@@ -899,6 +949,23 @@ async fn prompt_blocks(
     blocks
 }
 
+/// A temporary directory removed as soon as a probe ends.
+struct ProbeDir(PathBuf);
+
+impl ProbeDir {
+    fn create(parent: &std::path::Path, prefix: &str) -> Result<Self> {
+        let path = parent.join(format!("{prefix}-{}", crate::new_id()));
+        std::fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for ProbeDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Starts an agent just long enough to ask what it offers. It sends no prompt,
 /// and the session it opens is never used.
 pub async fn probe(
@@ -907,8 +974,31 @@ pub async fn probe(
     launcher: &AgentLauncher,
     cwd: PathBuf,
 ) -> Result<tp::Provider> {
-    // Its own servers would only slow it down, and it uses none.
-    let isolation = mcp::isolation(launcher, &cwd, &[], &[], core.config_home());
+    // Antigravity writes a conversation record on `session/new`, so probing points it at a
+    // throwaway `--gemini-dir` (which still uses the account's auth, loads no MCP servers,
+    // and leaves no empty conversations behind).
+    let _probe_dir;
+    let isolation = if matches!(launcher, AgentLauncher::Antigravity) {
+        let dir = ProbeDir::create(&cwd, "antigravity")?;
+        let args = vec!["--gemini-dir".to_owned(), dir.0.display().to_string()];
+        _probe_dir = Some(dir);
+        Isolation {
+            args,
+            env: vec![],
+            meta: None,
+        }
+    } else {
+        _probe_dir = None;
+        // Its own servers would only slow it down, and it uses none.
+        mcp::isolation(
+            launcher,
+            &cwd,
+            &[],
+            &[],
+            core.config_home(),
+            core.data_dir(),
+        )
+    };
     let agent = launch(core, launcher, &isolation).await?;
     Client
         .v1()
@@ -1076,6 +1166,20 @@ mod tests {
             json!(["EnterWorktree", "ExitWorktree"])
         );
         assert!(meta["claudeCode"]["emitRawSDKMessages"].is_array());
+    }
+
+    #[test]
+    fn antigravity_system_prompt_merges_into_meta() {
+        let existing = json!({ "other": 1 });
+        let Value::Object(existing) = existing else {
+            unreachable!()
+        };
+        let meta = with_antigravity_system_prompt(Some(existing), "hello tectr");
+        assert_eq!(meta["other"], json!(1));
+        assert_eq!(
+            meta["antigravity"]["systemPrompt"]["append"],
+            json!("hello tectr")
+        );
     }
 
     fn write(path: &Path, mode: u32) {

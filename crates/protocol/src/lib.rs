@@ -696,15 +696,15 @@ pub enum Command {
         id: McpServerId,
         profile_id: McpProfileId,
     },
-    /// Copy the MCP servers configured for Claude Code, Codex and OpenCode on this device into
-    /// its library. A name that's already taken is skipped.
+    /// Copy the MCP servers configured for Claude Code, Codex, OpenCode and Antigravity on this
+    /// device into its library. A name that's already taken is skipped.
     ImportMcpServers,
     /// Ask the added Claude and Codex agents for their connectors, and keep the library's
     /// connectors in step: new ones are added, gone ones are removed. An agent that can't be
     /// asked keeps the connectors it had.
     RefreshMcpConnectors,
-    /// List the conversations Claude Code and Codex keep on this device, newest first, for
-    /// agents added here. One already open in a tab is left out.
+    /// List the conversations Claude Code, Codex and Antigravity keep on this device, newest
+    /// first, for agents added here. One already open in a tab is left out.
     ListConversations,
     /// Open a conversation from [`Command::ListConversations`] as a new tab in a topic, with
     /// its history. The tab starts stopped, and its first prompt resumes the agent's own
@@ -902,7 +902,7 @@ pub enum CommandOutput {
 /// A conversation an agent keeps itself, outside tectr, which can be imported.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Conversation {
-    /// The agent that carries it on, such as `claude` or `codex`.
+    /// The agent that carries it on, such as `claude`, `codex` or `antigravity`.
     pub agent: String,
     /// The agent's own ID for it.
     pub id: String,

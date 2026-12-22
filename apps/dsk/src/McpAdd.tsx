@@ -12,7 +12,7 @@ import {
 } from "./mcp";
 import { Sheet } from "./Sheets";
 
-const ASK = "A URL, a command, a claude or codex mcp add line, or JSON from the docs";
+const ASK = "A URL, a command, a claude, codex or agy mcp add line, or JSON from the docs";
 
 /** Adds servers to the library from whatever was pasted. The full form is only for changing a
  * server later. `taken` are the names these servers can't have. `onAdded` gets them as saved,

@@ -28,6 +28,7 @@ net.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 reqwest.workspace = true
+rusqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-tungstenite.workspace = true

@@ -1,5 +1,5 @@
-//! Bringing in conversations Claude Code and Codex keep themselves. Reading them is in
-//! `crate::import`.
+//! Bringing in conversations Claude Code, Codex and Antigravity keep themselves. Reading them
+//! is in `crate::import`.
 
 use protocol::{
     CommandError, CommandOutput, PermissionMode, Session, SessionEvent, SessionEventKind,

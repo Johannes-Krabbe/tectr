@@ -1,12 +1,13 @@
-//! Conversations Claude Code and Codex keep themselves, found on this machine and turned into
-//! tectr's events, so a tab can show one and carry it on. Neither format is documented, so
-//! anything not understood is left out rather than failing the import.
+//! Conversations Claude Code, Codex and Antigravity keep themselves, found on this machine
+//! and turned into tectr's events, so a tab can show one and carry it on. None of these
+//! formats are documented, so anything not understood is left out rather than failing the
+//! import.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use protocol::{
@@ -26,16 +27,18 @@ const TITLE_CHARS: usize = 80;
 pub enum Source {
     Claude,
     Codex,
+    Antigravity,
 }
 
 impl Source {
-    pub const ALL: [Source; 2] = [Source::Claude, Source::Codex];
+    pub const ALL: [Source; 3] = [Source::Claude, Source::Codex, Source::Antigravity];
 
     /// The agent that carries its conversations on.
     pub fn agent(self) -> &'static str {
         match self {
             Source::Claude => "claude",
             Source::Codex => "codex",
+            Source::Antigravity => "antigravity",
         }
     }
 
@@ -62,6 +65,7 @@ pub fn list(home: &ConfigHome, sources: &[Source]) -> Vec<Conversation> {
         match source {
             Source::Claude => found.extend(claude::list(home)),
             Source::Codex => found.extend(codex::list(home)),
+            Source::Antigravity => found.extend(antigravity::list(home)),
         }
     }
     found.sort_by_key(|conversation| std::cmp::Reverse(conversation.updated_at_ms));
@@ -76,6 +80,7 @@ pub fn load(home: &ConfigHome, source: Source, id: &str) -> Result<Imported> {
     match source {
         Source::Claude => claude::load(home, id),
         Source::Codex => codex::load(home, id),
+        Source::Antigravity => antigravity::load(home, id),
     }
 }
 
@@ -192,9 +197,25 @@ fn str_at<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
 }
 
+fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let rest = &text[text.find(start)? + start.len()..];
+    Some(rest[..rest.find(end)?].trim())
+}
+
+fn parse_timestamp_str(raw: &str) -> Option<i64> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let parsed: jiff::Timestamp = raw
+        .parse()
+        .or_else(|_| raw.replacen(' ', "T", 1).parse())
+        .ok()?;
+    Some(parsed.as_millisecond())
+}
+
 fn timestamp(value: &Value) -> Option<i64> {
-    let timestamp: jiff::Timestamp = str_at(value, "timestamp")?.parse().ok()?;
-    Some(timestamp.as_millisecond())
+    parse_timestamp_str(str_at(value, "timestamp")?)
 }
 
 /// A path as the person reads it: inside the conversation's folder, from there.
@@ -436,11 +457,6 @@ mod claude {
             return None;
         }
         Some(text.to_owned())
-    }
-
-    fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
-        let rest = &text[text.find(start)? + start.len()..];
-        Some(rest[..rest.find(end)?].trim())
     }
 
     fn user(transcript: &mut Transcript, at: i64, entry: &Value) {
@@ -888,6 +904,291 @@ mod codex {
     }
 }
 
+mod antigravity {
+    use rusqlite::{Connection, OpenFlags};
+
+    use super::*;
+
+    fn db_path(home: &ConfigHome) -> Option<PathBuf> {
+        home.antigravity_dir()
+            .map(|dir| dir.join("conversation_summaries.db"))
+    }
+
+    fn transcript_path(home: &ConfigHome, id: &str) -> Option<PathBuf> {
+        home.antigravity_dir().map(|dir| {
+            dir.join("brain")
+                .join(id)
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl")
+        })
+    }
+
+    fn open_db(path: &Path) -> Option<Connection> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags).ok()?;
+        let _ = conn.busy_timeout(Duration::from_millis(500));
+        Some(conn)
+    }
+
+    /// The first workspace path stored in Antigravity's `workspace_uris` JSON array.
+    fn first_cwd(workspace_uris: &str) -> Option<String> {
+        let uris: Vec<String> = serde_json::from_str(workspace_uris).ok()?;
+        uris.into_iter().find_map(|uri| uri_to_path(&uri))
+    }
+
+    fn uri_to_path(uri: &str) -> Option<String> {
+        let trimmed = uri.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(parsed) = reqwest::Url::parse(trimmed)
+            && parsed.scheme() == "file"
+            && let Ok(path) = parsed.to_file_path()
+        {
+            return Some(path.display().to_string());
+        }
+        let path = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+        (!path.is_empty()).then(|| path.to_owned())
+    }
+
+    pub fn list(home: &ConfigHome) -> Vec<Conversation> {
+        let Some(conn) = db_path(home).and_then(|path| open_db(&path)) else {
+            return vec![];
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT conversation_id, title, preview, last_modified_time, workspace_uris \
+             FROM conversation_summaries \
+             WHERE parent_conversation_id = '' AND nesting_depth = 0 AND step_count > 0",
+        ) else {
+            return vec![];
+        };
+        let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        }) else {
+            return vec![];
+        };
+        rows.flatten()
+            .filter_map(|(id, title, preview, modified, uris)| {
+                let transcript = transcript_path(home, &id)?;
+                if !transcript.is_file() {
+                    return None;
+                }
+                let cwd = first_cwd(&uris)?;
+                let title = match title.trim() {
+                    "" => {
+                        let fallback = short(&preview);
+                        if fallback.is_empty() {
+                            return None;
+                        }
+                        fallback
+                    }
+                    title => title.to_owned(),
+                };
+                let updated_at_ms =
+                    parse_timestamp_str(&modified).unwrap_or_else(|| modified_ms(&transcript));
+                Some(Conversation {
+                    agent: Source::Antigravity.agent().to_owned(),
+                    id,
+                    title,
+                    cwd,
+                    updated_at_ms,
+                })
+            })
+            .collect()
+    }
+
+    fn summary(home: &ConfigHome, id: &str) -> (Option<String>, Option<String>) {
+        let Some(conn) = db_path(home).and_then(|path| open_db(&path)) else {
+            return (None, None);
+        };
+        let row: rusqlite::Result<(String, String)> = conn.query_row(
+            "SELECT title, workspace_uris FROM conversation_summaries WHERE conversation_id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        );
+        match row {
+            Ok((title, uris)) => {
+                let title = Some(title.trim().to_owned()).filter(|t| !t.is_empty());
+                (title, first_cwd(&uris))
+            }
+            Err(_) => (None, None),
+        }
+    }
+
+    pub fn load(home: &ConfigHome, id: &str) -> Result<Imported> {
+        let path = transcript_path(home, id)
+            .filter(|path| path.is_file())
+            .with_context(|| format!("Antigravity has no conversation {id} on this device"))?;
+        let entries: Vec<Value> = json_lines(BufReader::new(File::open(&path)?)).collect();
+        let (title, cwd) = summary(home, id);
+        convert(&entries, title, cwd)
+    }
+
+    pub(super) fn convert(
+        entries: &[Value],
+        title: Option<String>,
+        cwd: Option<String>,
+    ) -> Result<Imported> {
+        let mut transcript = Transcript::default();
+        let mut pending: VecDeque<String> = VecDeque::new();
+        let mut at = 0;
+
+        let finish_pending =
+            |transcript: &mut Transcript, at: i64, pending: &mut VecDeque<String>| {
+                while let Some(id) = pending.pop_front() {
+                    transcript.tool_done(at, &id, ToolCallStatus::Completed);
+                }
+            };
+
+        for entry in entries {
+            at = str_at(entry, "created_at")
+                .and_then(parse_timestamp_str)
+                .unwrap_or(at);
+            match (str_at(entry, "source"), str_at(entry, "type")) {
+                (Some("USER_EXPLICIT"), Some("USER_INPUT")) => {
+                    finish_pending(&mut transcript, at, &mut pending);
+                    if let Some(content) = str_at(entry, "content") {
+                        let text = between(content, "<USER_REQUEST>", "</USER_REQUEST>")
+                            .unwrap_or_else(|| content.trim());
+                        if !text.is_empty() {
+                            transcript.end_turn(at, StopReason::EndTurn);
+                            transcript.prompt(at, text.to_owned());
+                        }
+                    }
+                }
+                (_, Some("PLANNER_RESPONSE")) => {
+                    finish_pending(&mut transcript, at, &mut pending);
+                    let step = entry.get("step_index").and_then(Value::as_u64);
+                    // Matches the `step-<index>` messageId that `agy acp` emits, so an imported
+                    // conversation can be branched from any finished answer.
+                    if let Some(step) = step {
+                        transcript.last_message = Some(format!("step-{step}"));
+                    }
+                    if let Some(thinking) = str_at(entry, "thinking") {
+                        transcript.thought(at, thinking);
+                    }
+                    if let Some(content) = str_at(entry, "content") {
+                        transcript.message(at, content);
+                    }
+                    if let Some(calls) = entry.get("tool_calls").and_then(Value::as_array) {
+                        for (index, call) in calls.iter().enumerate() {
+                            let Some(name) = str_at(call, "name") else {
+                                continue;
+                            };
+                            let id = format!("step-{}-call-{index}", step.unwrap_or(0));
+                            let input = decode_args(call.get("args"));
+                            transcript.tool(at, &id, tool(name, input, cwd.as_deref()));
+                            pending.push_back(id);
+                        }
+                    }
+                }
+                (_, Some("GENERIC")) => {
+                    if let Some(id) = pending.pop_front() {
+                        let failed = str_at(entry, "status") == Some("ERROR")
+                            || entry.get("error").is_some_and(|v| match v {
+                                Value::Null => false,
+                                Value::String(s) => !s.trim().is_empty(),
+                                _ => true,
+                            })
+                            || entry
+                                .get("exit_code")
+                                .and_then(Value::as_i64)
+                                .is_some_and(|code| code != 0);
+                        let status = if failed {
+                            ToolCallStatus::Failed
+                        } else {
+                            ToolCallStatus::Completed
+                        };
+                        transcript.tool_done(at, &id, status);
+                    }
+                }
+                _ => {}
+            }
+        }
+        finish_pending(&mut transcript, at, &mut pending);
+        transcript.finish(at, title, cwd)
+    }
+
+    /// Antigravity logs each tool argument value as a JSON-encoded string inside `args`.
+    fn decode_args(args: Option<&Value>) -> Value {
+        let Some(Value::Object(map)) = args else {
+            return Value::Null;
+        };
+        let decoded: serde_json::Map<String, Value> = map
+            .iter()
+            .map(|(key, value)| {
+                let decoded = match value {
+                    Value::String(text) => {
+                        serde_json::from_str::<Value>(text).unwrap_or_else(|_| value.clone())
+                    }
+                    other => other.clone(),
+                };
+                (key.clone(), decoded)
+            })
+            .collect();
+        Value::Object(decoded)
+    }
+
+    fn tool(name: &str, input: Value, cwd: Option<&str>) -> ToolCallPatch {
+        let field = |key: &str| str_at(&input, key).map(str::to_owned);
+        let path = field("Path").or_else(|| field("path"));
+        let shown = path.as_deref().map(|path| shown_path(path, cwd));
+        let on = |verb: &str| match &shown {
+            Some(path) => format!("{verb} {path}"),
+            None => verb.to_owned(),
+        };
+        let (title, kind) = match name {
+            "run_command" => (
+                field("CommandLine").unwrap_or_else(|| "Terminal".to_owned()),
+                "execute",
+            ),
+            "read_file" => (on("Read"), "read"),
+            "edit_file" => (on("Edit"), "edit"),
+            "write_file" => (on("Write"), "edit"),
+            "search_web" => (
+                format!("Search for {}", field("query").unwrap_or_default()),
+                "fetch",
+            ),
+            "invoke_subagent" => (
+                field("Role").unwrap_or_else(|| "Subagent".to_owned()),
+                "think",
+            ),
+            "update_steps" => ("Update the plan".to_owned(), "think"),
+            _ => (name.to_owned(), "other"),
+        };
+        let content = match (name, &path) {
+            ("edit_file", Some(path)) => {
+                field("Replacement").map(|new_text| ToolCallContent::Diff {
+                    path: path.clone(),
+                    old_text: field("Target"),
+                    new_text,
+                })
+            }
+            ("write_file", Some(path)) => field("Content").map(|new_text| ToolCallContent::Diff {
+                path: path.clone(),
+                old_text: None,
+                new_text,
+            }),
+            _ => None,
+        };
+        ToolCallPatch {
+            title: Some(title.trim().to_owned()),
+            kind: Some(kind.to_owned()),
+            status: None,
+            locations: path.map(|path| vec![path]),
+            content: content.map(|content| vec![content]),
+            input: (!input.is_null()).then_some(input),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -916,11 +1217,7 @@ mod tests {
     fn home(dir: &Path) -> ConfigHome {
         ConfigHome {
             home: Some(dir.to_owned()),
-            codex_home: None,
-            xdg_config: None,
-            opencode_config: None,
-            opencode_content: None,
-            claude_code: None,
+            ..ConfigHome::default()
         }
     }
 
@@ -1191,5 +1488,138 @@ mod tests {
             prompts(&load(&home, Source::Codex, id).unwrap()),
             ["check the diff", "and now?"]
         );
+    }
+
+    const ANTIGRAVITY: &str = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-22T20:41:39Z","content":"<USER_REQUEST>\nFix the parser\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-22T20:41:40Z","thinking":"Checking the file.","tool_calls":[{"name":"read_file","args":{"Path":"\"/repo/src/lib.rs\""}},{"name":"run_command","args":{"CommandLine":"\"cargo test\""}}]}
+{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-22T20:41:41Z","content":"fn parse() {}"}
+{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","exit_code":1,"created_at":"2026-12-22T20:41:42Z","content":"test failed"}
+{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-22T20:41:43Z","content":"Fixed it."}"#;
+
+    #[test]
+    fn an_antigravity_conversation_becomes_events_with_branchable_step_ids() {
+        let imported = antigravity::convert(
+            &lines(ANTIGRAVITY),
+            Some("Parser fix".into()),
+            Some("/repo".into()),
+        )
+        .unwrap();
+        assert_eq!(imported.title, "Parser fix");
+        assert_eq!(imported.cwd, "/repo");
+        let read = ToolCallPatch {
+            title: Some("Read src/lib.rs".into()),
+            kind: Some("read".into()),
+            status: None,
+            input: Some(json!({ "Path": "/repo/src/lib.rs" })),
+            locations: Some(vec!["/repo/src/lib.rs".into()]),
+            content: None,
+        };
+        let cmd = ToolCallPatch {
+            title: Some("cargo test".into()),
+            kind: Some("execute".into()),
+            status: None,
+            input: Some(json!({ "CommandLine": "cargo test" })),
+            locations: None,
+            content: None,
+        };
+        let patch = |status| ToolCallPatch {
+            status: Some(status),
+            ..ToolCallPatch::default()
+        };
+        assert_eq!(
+            kinds(&imported),
+            [
+                &SessionEventKind::UserPrompt {
+                    text: "Fix the parser".into(),
+                    images: vec![]
+                },
+                &SessionEventKind::AgentThought {
+                    text: "Checking the file.".into()
+                },
+                &SessionEventKind::ToolCall {
+                    id: "step-1-call-0".into(),
+                    tool: read
+                },
+                &SessionEventKind::ToolCall {
+                    id: "step-1-call-1".into(),
+                    tool: cmd
+                },
+                &SessionEventKind::ToolCallUpdate {
+                    id: "step-1-call-0".into(),
+                    tool: patch(ToolCallStatus::Completed)
+                },
+                &SessionEventKind::ToolCallUpdate {
+                    id: "step-1-call-1".into(),
+                    tool: patch(ToolCallStatus::Failed)
+                },
+                &SessionEventKind::AgentMessage {
+                    text: "Fixed it.".into()
+                },
+                &SessionEventKind::TurnEnded {
+                    stop_reason: StopReason::EndTurn,
+                    last_message: Some("step-4".into()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn antigravity_listing_reads_summaries_db_and_skips_subagents_and_missing_transcripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let agy = dir.path().join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&agy).unwrap();
+        let conn = rusqlite::Connection::open(agy.join("conversation_summaries.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id text PRIMARY KEY,
+                title text NOT NULL DEFAULT '',
+                preview text NOT NULL DEFAULT '',
+                step_count integer NOT NULL DEFAULT 0,
+                last_modified_time datetime NOT NULL,
+                workspace_uris text NOT NULL,
+                parent_conversation_id text NOT NULL DEFAULT '',
+                nesting_depth integer NOT NULL DEFAULT 0
+            );",
+        )
+        .unwrap();
+        let main_id = "11111111-2222-3333-4444-555555555555";
+        let sub_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let empty_id = "99999999-8888-7777-6666-555555555555";
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'Parser fix', 'Fix the parser', 5, '2026-12-22 20:43:33.082836+00:00', '[\"file:///my%20repo\"]', '', 0)",
+            [main_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'Subagent', '', 3, '2026-12-22 20:44:00+00:00', '[\"file:///my%20repo\"]', ?2, 1)",
+            [sub_id, main_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'No transcript', '', 2, '2026-12-22 20:45:00+00:00', '[\"file:///my%20repo\"]', '', 0)",
+            [empty_id],
+        )
+        .unwrap();
+        for id in [main_id, sub_id] {
+            write(
+                &agy.join(format!(
+                    "brain/{id}/.system_generated/logs/transcript.jsonl"
+                )),
+                ANTIGRAVITY,
+            );
+        }
+
+        let home = home(dir.path());
+        let listed = list(&home, &[Source::Antigravity]);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].agent, "antigravity");
+        assert_eq!(listed[0].id, main_id);
+        assert_eq!(listed[0].title, "Parser fix");
+        assert_eq!(listed[0].cwd, "/my repo");
+
+        let loaded = load(&home, Source::Antigravity, main_id).unwrap();
+        assert_eq!(loaded.title, "Parser fix");
+        assert_eq!(loaded.cwd, "/my repo");
+        assert_eq!(prompts(&loaded), ["Fix the parser"]);
     }
 }

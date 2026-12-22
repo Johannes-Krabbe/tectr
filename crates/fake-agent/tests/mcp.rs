@@ -45,11 +45,7 @@ fn run_git(dir: &Path, args: &[&str]) {
 fn empty_home(root: &Path) -> ConfigHome {
     ConfigHome {
         home: Some(root.join("home")),
-        codex_home: None,
-        xdg_config: None,
-        opencode_config: None,
-        opencode_content: None,
-        claude_code: None,
+        ..ConfigHome::default()
     }
 }
 

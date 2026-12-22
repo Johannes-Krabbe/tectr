@@ -171,13 +171,13 @@ enum Cmd {
         #[arg(long)]
         model: Option<String>,
     },
-    /// List the Claude Code and Codex conversations that can be imported, newest first.
+    /// List the Claude Code, Codex and Antigravity conversations that can be imported, newest first.
     Conversations {
         /// The machine to list, by name or ID prefix. Needed only with more than one daemon.
         #[arg(long)]
         on: Option<String>,
     },
-    /// Open a Claude Code or Codex conversation as a new tab in a topic, with its history.
+    /// Open a Claude Code, Codex or Antigravity conversation as a new tab in a topic, with its history.
     /// Its first prompt carries it on where it left off.
     Import {
         topic: String,

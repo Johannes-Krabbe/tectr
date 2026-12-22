@@ -16,10 +16,10 @@ function matches(conversation: Conversation, agentName: string, query: string): 
     .every((word) => text.includes(word));
 }
 
-/** A new tab's way to carry on a Claude Code or Codex conversation here. It's the tab's own
- * page, like starting an agent: a search box over the conversations on the topic's device, the
- * ones from this workspace first. Typing filters, the list keys move, and Enter or a click
- * imports. Esc goes back to choosing what the tab is. */
+/** A new tab's way to carry on an agent's own conversation here. It's the tab's own page, like
+ * starting an agent: a search box over the conversations on the topic's device, the ones from
+ * this workspace first. Typing filters, the list keys move, and Enter or a click imports. Esc
+ * goes back to choosing what the tab is. */
 export function ImportConversation({
   entry,
   onImport,
@@ -81,7 +81,7 @@ export function ImportConversation({
           className="import-search"
           autoFocus
           value={query}
-          placeholder="Search Claude Code and Codex conversations"
+          placeholder="Search conversations"
           aria-label="Search conversations"
           spellCheck={false}
           autoCorrect="off"
@@ -105,7 +105,7 @@ export function ImportConversation({
         {!found && !error && <p className="import-note">Looking for conversations</p>}
         {found && shown.length === 0 && (
           <p className="import-note">
-            {found.length === 0 ? "No Claude Code or Codex conversations to import" : "Nothing matches"}
+            {found.length === 0 ? "No conversations to import" : "Nothing matches"}
           </p>
         )}
         <div ref={list} className="import-list" role="listbox" aria-label="Conversations">

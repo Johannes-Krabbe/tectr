@@ -336,7 +336,7 @@ struct McpServersView: View {
                     Button("Add a server", systemImage: "plus") {
                         adding = McpServer(id: store.newServerID(), name: "", transport: .stdio(command: "", args: [], env: [:]))
                     }
-                    Button("Import from Claude Code and Codex", systemImage: "square.and.arrow.down") {
+                    Button("Import from installed agents", systemImage: "square.and.arrow.down") {
                         Task {
                             if let imported = await store.importMcpServers(on: deviceID) { toasts.show(imported) }
                         }

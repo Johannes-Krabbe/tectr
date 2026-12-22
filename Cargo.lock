@@ -1383,6 +1383,7 @@ dependencies = [
  "net",
  "protocol",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

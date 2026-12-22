@@ -157,7 +157,7 @@ pub struct Isolation {
 
 /// Where each agent keeps its configuration and conversations. Tests point these at a
 /// temporary folder.
-#[derive(Debug, Clone)]
+#[derive(Debug, Default, Clone)]
 pub struct ConfigHome {
     pub home: Option<PathBuf>,
     pub codex_home: Option<PathBuf>,
@@ -167,6 +167,8 @@ pub struct ConfigHome {
     /// The Claude Code the adapter runs instead of the one it ships with, which is what
     /// lists the claude.ai connectors too.
     pub claude_code: Option<PathBuf>,
+    /// Antigravity's `.gemini` folder, defaulting to `~/.gemini`.
+    pub gemini_dir: Option<PathBuf>,
 }
 
 impl ConfigHome {
@@ -179,6 +181,7 @@ impl ConfigHome {
             opencode_config: var("OPENCODE_CONFIG").map(PathBuf::from),
             opencode_content: std::env::var("OPENCODE_CONFIG_CONTENT").ok(),
             claude_code: var("CLAUDE_CODE_EXECUTABLE").map(PathBuf::from),
+            gemini_dir: None,
         }
     }
 
@@ -190,6 +193,21 @@ impl ConfigHome {
 
     pub fn claude_dir(&self) -> Option<PathBuf> {
         self.home.as_ref().map(|home| home.join(".claude"))
+    }
+
+    pub fn gemini_dir(&self) -> Option<PathBuf> {
+        self.gemini_dir
+            .clone()
+            .or_else(|| self.home.as_ref().map(|home| home.join(".gemini")))
+    }
+
+    pub fn antigravity_dir(&self) -> Option<PathBuf> {
+        self.gemini_dir().map(|dir| dir.join("antigravity-cli"))
+    }
+
+    pub fn antigravity_mcp_config(&self) -> Option<PathBuf> {
+        self.gemini_dir()
+            .map(|dir| dir.join("config").join("mcp_config.json"))
     }
 
     fn codex_config(&self) -> Option<PathBuf> {
@@ -227,14 +245,17 @@ fn claude_meta(options: Value) -> Option<Map<String, Value>> {
 
 /// How each agent's own servers are switched off, apart from the `connectors` its topic turns
 /// on. Codex and OpenCode can only switch servers off one by one, so their config files are
-/// read for the names each time an agent starts. An agent's server with the name of one of
-/// tectr's `servers` is replaced rather than off.
+/// read for the names each time an agent starts. Antigravity reads `<gemini_dir>/config/mcp_config.json`,
+/// so when that file has active servers it gets a mirrored `--gemini-dir` under `data_dir`
+/// with an empty `mcp_config.json` while keeping its conversations and other config linked.
+/// An agent's server with the name of one of tectr's `servers` is replaced rather than off.
 pub fn isolation(
     launcher: &AgentLauncher,
     cwd: &Path,
     servers: &[AgentMcp],
     connectors: &[AgentConnector],
     home: &ConfigHome,
+    data_dir: &Path,
 ) -> Isolation {
     let keep: Vec<&str> = servers.iter().map(AgentMcp::name).collect();
     match launcher {
@@ -377,8 +398,104 @@ pub fn isolation(
                 meta: None,
             }
         }
+        AgentLauncher::Antigravity => antigravity_isolation(home, data_dir),
         AgentLauncher::Command { .. } => Isolation::default(),
     }
+}
+
+/// Switches off Antigravity's own global `mcp_config.json` without touching the user's files:
+/// when that file configures any enabled servers, a mirror of `~/.gemini` under `data_dir`
+/// symlinks everything else (including `antigravity-cli/`, where conversations and settings
+/// live) and puts an empty `config/mcp_config.json` in its place.
+fn antigravity_isolation(home: &ConfigHome, data_dir: &Path) -> Isolation {
+    let (Some(gemini_dir), Some(mcp_path)) = (home.gemini_dir(), home.antigravity_mcp_config())
+    else {
+        return Isolation::default();
+    };
+    if !antigravity_has_active_mcp(&mcp_path) {
+        return Isolation::default();
+    }
+    let mirror = data_dir.join("antigravity-gemini");
+    if let Err(error) = sync_antigravity_mirror(&gemini_dir, &mirror) {
+        tracing::warn!(
+            path = %mirror.display(),
+            "couldn't isolate Antigravity's MCP config: {error}"
+        );
+        return Isolation::default();
+    }
+    Isolation {
+        args: vec!["--gemini-dir".to_owned(), mirror.display().to_string()],
+        env: vec![],
+        meta: None,
+    }
+}
+
+fn antigravity_has_active_mcp(path: &Path) -> bool {
+    let Some(Value::Object(servers)) = json_file(path).and_then(|c| c.get("mcpServers").cloned())
+    else {
+        return false;
+    };
+    servers.values().any(|server| {
+        server
+            .as_object()
+            .is_none_or(|entry| entry.get("disabled").and_then(Value::as_bool) != Some(true))
+    })
+}
+
+fn sync_antigravity_mirror(source: &Path, mirror: &Path) -> std::io::Result<()> {
+    let mirror_config = mirror.join("config");
+    std::fs::create_dir_all(&mirror_config)?;
+    sync_symlinks(source, mirror, "config")?;
+    let source_config = source.join("config");
+    if source_config.is_dir() {
+        sync_symlinks(&source_config, &mirror_config, "mcp_config.json")?;
+    }
+    std::fs::write(
+        mirror_config.join("mcp_config.json"),
+        "{\"mcpServers\":{}}\n",
+    )?;
+    Ok(())
+}
+
+/// Keeps symlinks in `dest` matching the entries in `src`, except `skip`.
+fn sync_symlinks(src: &Path, dest: &Path, skip: &str) -> std::io::Result<()> {
+    let mut wanted = BTreeSet::new();
+    if let Ok(entries) = std::fs::read_dir(src) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_str() == Some(skip) {
+                continue;
+            }
+            let target = entry.path();
+            let link = dest.join(&name);
+            wanted.insert(name);
+            if std::fs::read_link(&link).ok().as_deref() == Some(target.as_path()) {
+                continue;
+            }
+            if link.symlink_metadata().is_ok() {
+                if link.is_dir() && !link.is_symlink() {
+                    std::fs::remove_dir_all(&link)?;
+                } else {
+                    std::fs::remove_file(&link)?;
+                }
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, &link)?;
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(dest) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_str() == Some(skip) || wanted.contains(&name) {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_symlink() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// OpenCode reads `opencode.json` and `.opencode/` in every folder from the project up to its
@@ -524,19 +641,27 @@ pub struct Found {
     pub transport: McpTransport,
 }
 
-/// Every server configured for Claude Code, Codex and OpenCode on this device, with why each
-/// one that can't come along can't. A name seen twice keeps the first.
+/// Every server configured for Claude Code, Codex, OpenCode and Antigravity on this device,
+/// with why each one that can't come along can't. A name seen twice keeps the first.
 pub fn import(home: &ConfigHome) -> (Vec<Found>, Vec<String>) {
     let mut found = vec![];
     let mut skipped = vec![];
     if let Some(home_dir) = &home.home {
-        claude_servers(&home_dir.join(".claude.json"), &mut found, &mut skipped);
+        json_mcp_servers(
+            &home_dir.join(".claude.json"),
+            "Claude Code",
+            &mut found,
+            &mut skipped,
+        );
     }
     if let Some(file) = home.codex_config() {
         codex_servers(&file, &mut found, &mut skipped);
     }
     for file in home.opencode_global() {
         opencode_servers(&file, &mut found, &mut skipped);
+    }
+    if let Some(file) = home.antigravity_mcp_config() {
+        json_mcp_servers(&file, "Antigravity", &mut found, &mut skipped);
     }
     let mut seen = BTreeSet::new();
     found.retain(|server| seen.insert(server.name.clone()));
@@ -563,16 +688,20 @@ fn string_map(value: Option<&Value>) -> BTreeMap<String, String> {
     }
 }
 
-fn claude_servers(path: &Path, found: &mut Vec<Found>, skipped: &mut Vec<String>) {
+/// Reads the standard `mcpServers` JSON map used by Claude Code and Antigravity.
+fn json_mcp_servers(path: &Path, source: &str, found: &mut Vec<Found>, skipped: &mut Vec<String>) {
     let Some(Value::Object(servers)) = json_file(path).and_then(|c| c.get("mcpServers").cloned())
     else {
         return;
     };
     for (name, server) in servers {
+        let url = ["url", "serverUrl", "httpUrl"]
+            .into_iter()
+            .find_map(|key| server.get(key).and_then(Value::as_str));
         let kind = server
             .get("type")
             .and_then(Value::as_str)
-            .unwrap_or("stdio");
+            .unwrap_or(if url.is_some() { "http" } else { "stdio" });
         let transport = match kind {
             "stdio" => server
                 .get("command")
@@ -582,17 +711,14 @@ fn claude_servers(path: &Path, found: &mut Vec<Found>, skipped: &mut Vec<String>
                     args: strings(server.get("args")),
                     env: string_map(server.get("env")),
                 }),
-            "http" => server
-                .get("url")
-                .and_then(Value::as_str)
-                .map(|url| McpTransport::Http {
-                    url: url.to_owned(),
-                    headers: string_map(server.get("headers")),
-                    oauth_client_id: None,
-                }),
+            "http" | "streamable-http" => url.map(|url| McpTransport::Http {
+                url: url.to_owned(),
+                headers: string_map(server.get("headers")),
+                oauth_client_id: None,
+            }),
             _ => None,
         };
-        push(found, skipped, "Claude Code", name, transport, kind);
+        push(found, skipped, source, name, transport, kind);
     }
 }
 
@@ -886,11 +1012,7 @@ mod tests {
     fn home(dir: &Path) -> ConfigHome {
         ConfigHome {
             home: Some(dir.to_owned()),
-            codex_home: None,
-            xdg_config: None,
-            opencode_config: None,
-            opencode_content: None,
-            claude_code: None,
+            ..ConfigHome::default()
         }
     }
 
@@ -979,6 +1101,7 @@ mod tests {
             &[stdio_server("files")],
             &codex,
             &home(dir.path()),
+            dir.path(),
         );
         assert_eq!(
             isolation.env,
@@ -1012,6 +1135,7 @@ mod tests {
             &servers,
             &connectors,
             &home(dir.path()),
+            dir.path(),
         );
         assert_eq!(
             isolation.env,
@@ -1047,6 +1171,7 @@ mod tests {
             &[],
             &connectors,
             &home(dir.path()),
+            dir.path(),
         );
         assert_eq!(
             isolation.args,
@@ -1081,6 +1206,7 @@ mod tests {
             &[stdio_server("github")],
             &[],
             &home(dir.path()),
+            dir.path(),
         );
         assert_eq!(
             isolation.args,
@@ -1121,6 +1247,7 @@ mod tests {
             &[stdio_server("project")],
             &[],
             &config,
+            dir.path(),
         );
         let (name, value) = &isolation.env[0];
         assert_eq!(name, "OPENCODE_CONFIG_CONTENT");
@@ -1146,9 +1273,80 @@ mod tests {
                 dir.path(),
                 &[],
                 &[],
-                &home(dir.path())
+                &home(dir.path()),
+                dir.path(),
             ),
             Isolation::default()
+        );
+    }
+
+    #[test]
+    fn antigravity_isolates_active_mcp_servers_without_touching_user_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        // Missing or disabled servers need no override.
+        assert_eq!(
+            isolation(
+                &AgentLauncher::Antigravity,
+                dir.path(),
+                &[],
+                &[],
+                &home(dir.path()),
+                &data,
+            ),
+            Isolation::default()
+        );
+        let gemini = dir.path().join(".gemini");
+        write(
+            &gemini.join("config/mcp_config.json"),
+            r#"{"mcpServers":{"off":{"command":"x","disabled":true}}}"#,
+        );
+        assert_eq!(
+            isolation(
+                &AgentLauncher::Antigravity,
+                dir.path(),
+                &[],
+                &[],
+                &home(dir.path()),
+                &data,
+            ),
+            Isolation::default()
+        );
+
+        // An enabled server triggers a mirror that keeps conversations and other config linked.
+        write(&gemini.join("antigravity-cli/settings.json"), r#"{"a":1}"#);
+        write(&gemini.join("config/config.json"), r#"{"b":2}"#);
+        let original = r#"{"mcpServers":{"active":{"command":"run-mcp"}}}"#;
+        write(&gemini.join("config/mcp_config.json"), original);
+        let iso = isolation(
+            &AgentLauncher::Antigravity,
+            dir.path(),
+            &[],
+            &[],
+            &home(dir.path()),
+            &data,
+        );
+        let mirror = data.join("antigravity-gemini");
+        assert_eq!(
+            iso.args,
+            ["--gemini-dir", mirror.display().to_string().as_str()]
+        );
+        assert_eq!(
+            std::fs::read_to_string(mirror.join("config/mcp_config.json")).unwrap(),
+            "{\"mcpServers\":{}}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(mirror.join("antigravity-cli/settings.json")).unwrap(),
+            r#"{"a":1}"#
+        );
+        assert_eq!(
+            std::fs::read_to_string(mirror.join("config/config.json")).unwrap(),
+            r#"{"b":2}"#
+        );
+        // The user's own file is untouched.
+        assert_eq!(
+            std::fs::read_to_string(gemini.join("config/mcp_config.json")).unwrap(),
+            original
         );
     }
 
@@ -1277,7 +1475,7 @@ mod tests {
     }
 
     #[test]
-    fn import_reads_all_three_agents_and_says_what_it_left_out() {
+    fn import_reads_all_four_agents_and_says_what_it_left_out() {
         let dir = tempfile::tempdir().unwrap();
         write(
             &dir.path().join(".claude.json"),
@@ -1296,9 +1494,20 @@ mod tests {
             &dir.path().join(".config/opencode/opencode.json"),
             r#"{"mcp":{"local":{"type":"local","command":["run","it"],"environment":{"A":"b"}}}}"#,
         );
+        write(
+            &dir.path().join(".gemini/config/mcp_config.json"),
+            r#"{"mcpServers":{
+                "github":{"command":"dup"},
+                "sqlite":{"command":"sqlite-mcp","args":["db.sqlite"],"env":{"RO":"1"}},
+                "legacy":{"serverUrl":"https://ag.example/mcp","headers":{"X-Key":"k"}}
+            }}"#,
+        );
         let (found, skipped) = import(&home(dir.path()));
         let names: Vec<_> = found.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, ["github", "linear", "sentry", "local"]);
+        assert_eq!(
+            names,
+            ["github", "linear", "sentry", "local", "sqlite", "legacy"]
+        );
         assert_eq!(
             found[0].transport,
             McpTransport::Stdio {
@@ -1324,6 +1533,22 @@ mod tests {
                 command: "run".into(),
                 args: vec!["it".into()],
                 env: BTreeMap::from([("A".into(), "b".into())]),
+            }
+        );
+        assert_eq!(
+            found[4].transport,
+            McpTransport::Stdio {
+                command: "sqlite-mcp".into(),
+                args: vec!["db.sqlite".into()],
+                env: BTreeMap::from([("RO".into(), "1".into())]),
+            }
+        );
+        assert_eq!(
+            found[5].transport,
+            McpTransport::Http {
+                url: "https://ag.example/mcp".into(),
+                headers: BTreeMap::from([("X-Key".into(), "k".into())]),
+                oauth_client_id: None,
             }
         );
         assert_eq!(skipped.len(), 2, "{skipped:?}");

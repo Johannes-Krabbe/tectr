@@ -194,7 +194,7 @@ export interface ClosedWorkspace {
   topics: number;
 }
 
-/** A conversation Claude Code or Codex keeps itself, which can be imported into a topic. */
+/** A conversation an agent keeps itself, which can be imported into a topic. */
 export interface Conversation {
   /** The agent that carries it on. */
   agent: string;

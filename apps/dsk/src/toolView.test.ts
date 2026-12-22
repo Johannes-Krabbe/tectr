@@ -67,8 +67,14 @@ test("a request says which file it changes and by how much, or what a command is
   });
   const described = { title: "`ls`", input: { command: "ls", description: "List files" } };
   assert.deepEqual(requestHead(described, "/r"), { kind: "text", text: "List files" });
+  const agyCommand = {
+    title: "cargo test",
+    input: { CommandLine: "cargo test", toolSummary: "Run unit tests" },
+  };
+  assert.deepEqual(requestHead(agyCommand, "/r"), { kind: "text", text: "Run unit tests" });
   // Titled with the command itself, which the details show anyway.
   assert.equal(requestHead({ title: "`ls`", input: { command: "ls" } }, "/r"), null);
+  assert.equal(requestHead({ title: "ls", input: { CommandLine: "ls" } }, "/r"), null);
   assert.deepEqual(requestHead({ title: "Fetch a page" }, "/r"), { kind: "text", text: "Fetch a page" });
 });
 
@@ -84,10 +90,18 @@ test("a tool's input reads as its command, plan or path", () => {
     kind: "command",
     text: "ls -la",
   });
+  assert.deepEqual(inputSummary({ input: { CommandLine: "echo hi", WaitMsBeforeAsync: 5000 } }), {
+    kind: "command",
+    text: "echo hi",
+  });
   assert.deepEqual(inputSummary({ input: { plan: "# Plan" } }), { kind: "markdown", text: "# Plan" });
   assert.deepEqual(inputSummary({ input: { file_path: "/a/b.rs", old_string: "x" } }), {
     kind: "path",
     text: "/a/b.rs",
+  });
+  assert.deepEqual(inputSummary({ input: { Path: "/a/c.rs" } }), {
+    kind: "path",
+    text: "/a/c.rs",
   });
   assert.equal(inputSummary({ input: {} }), null);
   assert.equal(inputSummary({}), null);

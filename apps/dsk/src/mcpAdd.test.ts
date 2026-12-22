@@ -91,7 +91,7 @@ test("a command over several lines reads as one", () => {
   assert.equal(server.name, "context7");
 });
 
-test("claude mcp add-json and codex mcp add lines are read too", () => {
+test("claude mcp add-json, codex mcp add and agy mcp add lines are read too", () => {
   assert.deepEqual(
     one(`claude mcp add-json weather '{"type":"stdio","command":"weather-mcp","args":["--metric"]}'`)
       .transport,
@@ -107,6 +107,32 @@ test("claude mcp add-json and codex mcp add lines are read too", () => {
     url: "https://s.example/mcp",
     headers: { Authorization: "Bearer ${TOKEN}" },
   });
+  assert.deepEqual(
+    one('agy mcp add --header "Authorization: Bearer <token>" api https://example.com/mcp'),
+    {
+      name: "api",
+      transport: {
+        type: "http",
+        url: "https://example.com/mcp",
+        headers: { Authorization: "Bearer <token>" },
+      },
+      blanks: [{ in: "headers", key: "Authorization" }],
+    },
+  );
+  assert.deepEqual(
+    one("agy mcp add --type stdio --env GITHUB_TOKEN=xxx gh -- docker run -i ghcr.io/github/mcp"),
+    {
+      name: "gh",
+      transport: {
+        type: "stdio",
+        command: "docker",
+        args: ["run", "-i", "ghcr.io/github/mcp"],
+        env: { GITHUB_TOKEN: "xxx" },
+      },
+      blanks: [{ in: "env", key: "GITHUB_TOKEN" }],
+    },
+  );
+  assert.match(problem("agy mcp add"), /agy mcp add needs a name/);
 });
 
 test("JSON from docs is read in every common shape, comments and all", () => {

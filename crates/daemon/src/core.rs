@@ -3013,14 +3013,7 @@ pub(crate) mod tests {
                 launcher: None,
             },
             agent_cli: None,
-            config_home: ConfigHome {
-                home: None,
-                codex_home: None,
-                xdg_config: None,
-                opencode_config: None,
-                opencode_content: None,
-                claude_code: None,
-            },
+            config_home: ConfigHome::default(),
             tailnet: Tailnet::Loopback {
                 domain: "test.ts.net".to_owned(),
                 port: 0,

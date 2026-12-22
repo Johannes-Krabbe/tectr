@@ -530,9 +530,10 @@ function pairOf(text: string, separator: "=" | ":"): [string, string] | null {
   return [text.slice(0, at).trim(), text.slice(at + 1).trim()];
 }
 
-/** `claude mcp add [options] NAME COMMAND_OR_URL [ARGS]`, and `add-json NAME JSON`. */
-function fromClaude(words: string[]): Pasted {
-  if (words[0] === "add-json") {
+/** `<cli> mcp add [options] NAME COMMAND_OR_URL [ARGS]`, plus `claude mcp add-json NAME JSON`.
+ * Shared by `claude mcp add` and `agy mcp add`, which take the same flags. */
+function fromCliAdd(cli: "claude" | "agy", words: string[]): Pasted {
+  if (cli === "claude" && words[0] === "add-json") {
     const [name, json] = words.slice(1);
     if (!name || !json) return { error: "claude mcp add-json needs a name and the JSON" };
     try {
@@ -555,7 +556,7 @@ function fromClaude(words: string[]): Pasted {
     if (word === "--") {
       rest.push(...words.slice(index + 1));
       break;
-    } else if ((word === "--transport" || word === "-t") && next) {
+    } else if ((word === "--transport" || word === "--type" || word === "-t") && next) {
       transport = next;
       index++;
     } else if ((word === "--env" || word === "-e") && next) {
@@ -570,6 +571,8 @@ function fromClaude(words: string[]): Pasted {
       index++;
     } else if (word.startsWith("--transport=")) {
       transport = word.slice("--transport=".length);
+    } else if (word.startsWith("--type=")) {
+      transport = word.slice("--type=".length);
     } else if (word.startsWith("-") && rest.length < 2) {
       // Flags tectr has no use for, like --callback-port, are skipped.
     } else {
@@ -577,7 +580,7 @@ function fromClaude(words: string[]): Pasted {
     }
   }
   const [name, target, ...args] = rest;
-  if (!name || !target) return { error: "claude mcp add needs a name and a command or url" };
+  if (!name || !target) return { error: `${cli} mcp add needs a name and a command or url` };
   if (transport === "sse") return { error: `${name} uses SSE, which tectr doesn't support` };
   if (transport === "http" || isUrl(target)) {
     return { found: [found(cleanName(name), { type: "http", url: target, headers })] };
@@ -641,7 +644,10 @@ export function readPasted(text: string): Pasted {
   if ("error" in split) return { error: split.error };
   const words = split.args;
   if (words[0] === "claude" && words[1] === "mcp" && words[2]?.startsWith("add")) {
-    return fromClaude(words.slice(2));
+    return fromCliAdd("claude", words.slice(2));
+  }
+  if (words[0] === "agy" && words[1] === "mcp" && words[2] === "add") {
+    return fromCliAdd("agy", words.slice(2));
   }
   if (words[0] === "codex" && words[1] === "mcp" && words[2] === "add") {
     return fromCodex(words.slice(2));

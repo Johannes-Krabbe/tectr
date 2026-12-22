@@ -140,12 +140,22 @@ struct State {
     subagents: bool,
 }
 
-fn prompt_text(prompt: Option<SystemPrompt>) -> Option<String> {
-    let blocks = prompt?.content.into_iter().filter_map(|block| match block {
-        ContentBlock::Text(text) => Some(text.text),
-        _ => None,
-    });
-    Some(blocks.collect::<Vec<_>>().join("\n\n"))
+fn prompt_text(
+    prompt: Option<SystemPrompt>,
+    meta: Option<&serde_json::Map<String, Value>>,
+) -> Option<String> {
+    if let Some(prompt) = prompt {
+        let blocks = prompt.content.into_iter().filter_map(|block| match block {
+            ContentBlock::Text(text) => Some(text.text),
+            _ => None,
+        });
+        return Some(blocks.collect::<Vec<_>>().join("\n\n"));
+    }
+    meta?
+        .get("antigravity")?
+        .pointer("/systemPrompt/append")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 /// Like Claude's list: a default entry naming the real model, then the models.
@@ -218,6 +228,7 @@ async fn main() -> Result<(), Error> {
     let images = !std::env::args().any(|arg| arg == "--no-images");
     let fork = !std::env::args().any(|arg| arg == "--no-fork");
     let steering = !std::env::args().any(|arg| arg == "--no-steer");
+    let antigravity_prompt = std::env::args().any(|arg| arg == "--antigravity-system-prompt");
 
     let on_new = state.clone();
     let on_resume = state.clone();
@@ -238,24 +249,33 @@ async fn main() -> Result<(), Error> {
                     && request.client_capabilities.elicitation.is_some();
                 let mut meta = serde_json::Map::new();
                 meta.insert("steering".to_owned(), json!({ "supported": steering }));
+                let mut capabilities = AgentCapabilities::new()
+                    .session_capabilities(
+                        SessionCapabilities::new()
+                            .resume(SessionResumeCapabilities::new())
+                            .system_prompt(
+                                (!antigravity_prompt).then(SessionSystemPromptCapabilities::new),
+                            )
+                            .fork(fork.then(SessionForkCapabilities::new)),
+                    )
+                    .mcp_capabilities(McpCapabilities::new().http(true))
+                    .prompt_capabilities(
+                        PromptCapabilities::new()
+                            .image(images)
+                            .embedded_context(true),
+                    );
+                if antigravity_prompt {
+                    let mut cap_meta = serde_json::Map::new();
+                    cap_meta.insert(
+                        "antigravity".to_owned(),
+                        json!({ "systemPrompt": { "append": true } }),
+                    );
+                    capabilities = capabilities.meta(cap_meta);
+                }
                 responder.respond(
                     InitializeResponse::new(request.protocol_version)
                         .meta(meta)
-                        .agent_capabilities(
-                            AgentCapabilities::new()
-                                .session_capabilities(
-                                    SessionCapabilities::new()
-                                        .resume(SessionResumeCapabilities::new())
-                                        .system_prompt(SessionSystemPromptCapabilities::new())
-                                        .fork(fork.then(SessionForkCapabilities::new)),
-                                )
-                                .mcp_capabilities(McpCapabilities::new().http(true))
-                                .prompt_capabilities(
-                                    PromptCapabilities::new()
-                                        .image(images)
-                                        .embedded_context(true),
-                                ),
-                        )
+                        .agent_capabilities(capabilities)
                         .agent_info(Implementation::new("fake-agent", "0.0.0")),
                 )
             },
@@ -266,8 +286,8 @@ async fn main() -> Result<(), Error> {
                 let mut state = on_new.lock().unwrap();
                 state.cwd = request.cwd;
                 state.mcp = request.mcp_servers;
+                state.system_prompt = prompt_text(request.system_prompt, request.meta.as_ref());
                 state.meta = request.meta;
-                state.system_prompt = prompt_text(request.system_prompt);
                 responder.respond(
                     NewSessionResponse::new("fake-session")
                         .modes(mode_state(&state.mode))
@@ -281,8 +301,8 @@ async fn main() -> Result<(), Error> {
                 let mut state = on_resume.lock().unwrap();
                 state.cwd = request.cwd;
                 state.mcp = request.mcp_servers;
+                state.system_prompt = prompt_text(request.system_prompt, request.meta.as_ref());
                 state.meta = request.meta;
-                state.system_prompt = prompt_text(request.system_prompt);
                 state.resumed = true;
                 state.resumed_id = Some(request.session_id.to_string());
                 responder.respond(
@@ -308,8 +328,8 @@ async fn main() -> Result<(), Error> {
                 state.forked = Some(format!("{}@{at}", request.session_id));
                 state.cwd = request.cwd;
                 state.mcp = request.mcp_servers;
+                state.system_prompt = prompt_text(request.system_prompt, request.meta.as_ref());
                 state.meta = request.meta;
-                state.system_prompt = prompt_text(request.system_prompt);
                 responder.respond(
                     ForkSessionResponse::new("fake-fork")
                         .modes(mode_state(&state.mode))
