@@ -949,23 +949,6 @@ async fn prompt_blocks(
     blocks
 }
 
-/// A temporary directory removed as soon as a probe ends.
-struct ProbeDir(PathBuf);
-
-impl ProbeDir {
-    fn create(parent: &std::path::Path, prefix: &str) -> Result<Self> {
-        let path = parent.join(format!("{prefix}-{}", crate::new_id()));
-        std::fs::create_dir_all(&path)?;
-        Ok(Self(path))
-    }
-}
-
-impl Drop for ProbeDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Starts an agent just long enough to ask what it offers. It sends no prompt,
 /// and the session it opens is never used.
 pub async fn probe(
@@ -974,33 +957,19 @@ pub async fn probe(
     launcher: &AgentLauncher,
     cwd: PathBuf,
 ) -> Result<tp::Provider> {
-    // Antigravity writes a conversation record on `session/new`, so probing points it at a
-    // throwaway `--gemini-dir` (which still uses the account's auth, loads no MCP servers,
-    // and leaves no empty conversations behind).
-    let _probe_dir;
-    let isolation = if matches!(launcher, AgentLauncher::Antigravity) {
-        let dir = ProbeDir::create(&cwd, "antigravity")?;
-        let args = vec!["--gemini-dir".to_owned(), dir.0.display().to_string()];
-        _probe_dir = Some(dir);
-        Isolation {
-            args,
-            env: vec![],
-            meta: None,
-        }
-    } else {
-        _probe_dir = None;
-        // Its own servers would only slow it down, and it uses none.
-        mcp::isolation(
-            launcher,
-            &cwd,
-            &[],
-            &[],
-            core.config_home(),
-            core.data_dir(),
-        )
-    };
+    // Its own servers would only slow it down, and it uses none.
+    let isolation = mcp::isolation(
+        launcher,
+        &cwd,
+        &[],
+        &[],
+        core.config_home(),
+        core.data_dir(),
+    );
     let agent = launch(core, launcher, &isolation).await?;
-    Client
+    let probe_session = Arc::new(Mutex::new(None::<String>));
+    let opened = probe_session.clone();
+    let result = Client
         .v1()
         .connect_with(agent, async |connection: ConnectionTo<Agent>| {
             let init = connection
@@ -1014,6 +983,7 @@ pub async fn probe(
                 .send_request(NewSessionRequest::new(cwd.clone()).meta(isolation.meta.clone()))
                 .block_task()
                 .await?;
+            *opened.lock().unwrap() = Some(session.session_id.to_string());
             let options = session.config_options.unwrap_or_default();
 
             let available = mode_ids(session.modes.as_ref(), &options);
@@ -1094,7 +1064,43 @@ pub async fn probe(
             })
         })
         .await
-        .map_err(|error| anyhow!("{error}"))
+        .map_err(|error| anyhow!("{error}"));
+    // Antigravity saves a conversation record on `session/new` under `~/.gemini/antigravity-cli`
+    // (where Linux also stores its OAuth token, so probing can't use a separate `--gemini-dir`).
+    // Delete just the empty probe session after the process exits.
+    let session_id = probe_session.lock().unwrap().take();
+    if matches!(launcher, AgentLauncher::Antigravity)
+        && let Some(session_id) = session_id
+    {
+        clean_antigravity_probe(&session_id, &isolation.env).await;
+    }
+    result
+}
+
+async fn clean_antigravity_probe(session_id: &str, env: &[(String, String)]) {
+    if session_id.is_empty()
+        || !session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return;
+    }
+    let Ok(program) = program_path(PathBuf::from("agy"), env) else {
+        return;
+    };
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(["conversations", "clean", "--yes", session_id])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    if let Err(error) = tokio::time::timeout(Duration::from_secs(10), command.status()).await {
+        tracing::debug!(
+            session_id,
+            "cleaning Antigravity probe session timed out: {error}"
+        );
+    }
 }
 
 fn efforts_in(options: &[SessionConfigOption]) -> Vec<tp::ProviderEffort> {
