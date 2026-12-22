@@ -155,7 +155,8 @@ test('the board fixture is consistent with the domain model', () => {
 
 test('app code never contains raw colors', () => {
   const root = fileURLToPath(new URL('../..', import.meta.url));
-  const rawColor = /#[0-9a-fA-F]{3,8}\b|\b(rgba?|hsla?|oklch)\(|Color\((red|white|hue):|\bColor\.(white|black|gray|red|orange|yellow|green|blue|purple)\b/;
+  // SwiftTerm.Color converts token UIColors into SwiftTerm's 16-bit ANSI palette struct.
+  const rawColor = /#[0-9a-fA-F]{3,8}\b|\b(rgba?|hsla?|oklch)\(|(?<!SwiftTerm\.)\bColor\((red|white|hue):|\bColor\.(white|black|gray|red|orange|yellow|green|blue|purple)\b/;
   const found = [];
   for (const dir of ['apps/dsk/src', 'apps/ios/Tectr', 'apps/ios/TectrDesign/Sources']) {
     for (const file of readdirSync(join(root, dir), { recursive: true, encoding: 'utf8' })) {
