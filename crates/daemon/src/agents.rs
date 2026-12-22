@@ -126,12 +126,13 @@ impl AgentLauncher {
             (Self::OpenCode, PermissionMode::Auto) => Some("build"),
             (Self::OpenCode, PermissionMode::Plan) => Some("plan"),
             (Self::OpenCode, _) => None,
-            // Antigravity's ACP server has four runtime modes and no runtime bypass mode.
+            // Antigravity's ACP server has four runtime modes; yolo runs in accept-edits
+            // (unsandboxed) while tectr auto-approves every permission request it sends.
             (Self::Antigravity, PermissionMode::Manual) => Some("default"),
             (Self::Antigravity, PermissionMode::AcceptEdits) => Some("accept-edits"),
             (Self::Antigravity, PermissionMode::Auto) => Some("auto"),
+            (Self::Antigravity, PermissionMode::Yolo) => Some("accept-edits"),
             (Self::Antigravity, PermissionMode::Plan) => Some("plan"),
-            (Self::Antigravity, _) => None,
             (_, PermissionMode::Manual) => Some("default"),
             (_, PermissionMode::AcceptEdits) => Some("acceptEdits"),
             (_, PermissionMode::Auto) => Some("auto"),
@@ -140,11 +141,17 @@ impl AgentLauncher {
         }
     }
 
+    /// Whether tectr itself answers every permission request for this mode, because the
+    /// agent has no runtime bypass mode of its own.
+    pub fn auto_approves(&self, mode: PermissionMode) -> bool {
+        matches!((self, mode), (Self::Antigravity, PermissionMode::Yolo))
+    }
+
     /// The mode an agent's own mode ID stands for, if it's one tectr offers.
     pub fn mode_for_id(&self, id: &str) -> Option<PermissionMode> {
         PermissionMode::ALL
             .into_iter()
-            .find(|mode| self.mode_id(*mode) == Some(id))
+            .find(|mode| !self.auto_approves(*mode) && self.mode_id(*mode) == Some(id))
     }
 
     /// Claude's adapter, which passes on Claude Code's own messages when asked. A command
@@ -311,7 +318,7 @@ mod tests {
         );
         assert_eq!(AgentLauncher::OpenCode.mode_id(PermissionMode::Yolo), None);
 
-        // Antigravity has four runtime modes and no runtime bypass mode.
+        // Antigravity has four runtime modes, plus yolo via accept-edits + client auto-approve.
         assert_eq!(
             AgentLauncher::Antigravity.mode_id(PermissionMode::Manual),
             Some("default")
@@ -325,13 +332,15 @@ mod tests {
             Some("auto")
         );
         assert_eq!(
+            AgentLauncher::Antigravity.mode_id(PermissionMode::Yolo),
+            Some("accept-edits")
+        );
+        assert_eq!(
             AgentLauncher::Antigravity.mode_id(PermissionMode::Plan),
             Some("plan")
         );
-        assert_eq!(
-            AgentLauncher::Antigravity.mode_id(PermissionMode::Yolo),
-            None
-        );
+        assert!(AgentLauncher::Antigravity.auto_approves(PermissionMode::Yolo));
+        assert!(!AgentLauncher::Antigravity.auto_approves(PermissionMode::AcceptEdits));
         assert_eq!(
             AgentLauncher::Antigravity.mode_for_id("accept-edits"),
             Some(PermissionMode::AcceptEdits)

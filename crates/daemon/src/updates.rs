@@ -26,6 +26,8 @@ pub struct Shared {
     pub root: Option<String>,
     /// The agent's mode as of the last thing it said or was told.
     pub current_mode: Option<String>,
+    /// tectr itself answers every permission request for this session (Antigravity's yolo).
+    pub auto_approve: bool,
     /// The agent's options, as it last reported them.
     pub options: Vec<SessionConfigOption>,
     /// The last thing the session's own agent said this turn, which goes on the turn's end.
@@ -58,6 +60,10 @@ impl Updates {
 
     pub fn session_id(&self) -> &tp::SessionId {
         &self.id
+    }
+
+    pub fn auto_approving(&self) -> bool {
+        self.shared.lock().unwrap().auto_approve
     }
 
     /// The subagent a session ID belongs to, or `None` for the session's own agent.
@@ -424,8 +430,17 @@ impl Updates {
 
     /// The agent moved to another mode by itself, as Claude does once a plan is approved.
     pub fn mode_changed(&self, mode_id: String) {
-        self.shared.lock().unwrap().current_mode = Some(mode_id.clone());
+        let keep_yolo = {
+            let mut shared = self.shared.lock().unwrap();
+            shared.current_mode = Some(mode_id.clone());
+            shared.auto_approve
+                && self.launcher.mode_id(tp::PermissionMode::Yolo) == Some(mode_id.as_str())
+        };
+        if keep_yolo {
+            return;
+        }
         if let Some(mode) = self.launcher.mode_for_id(&mode_id) {
+            self.shared.lock().unwrap().auto_approve = false;
             self.core.mode_changed(&self.id, mode);
         }
     }

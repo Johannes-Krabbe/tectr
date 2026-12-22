@@ -297,6 +297,15 @@ async fn drive(
         .on_receive_request(
             async move |request: RequestPermissionRequest, responder, _connection| {
                 let (core, updates) = &on_permission;
+                if updates.auto_approving()
+                    && let Some(option_id) = allow_option_id(&request.options)
+                {
+                    let outcome = RequestPermissionOutcome::Selected(
+                        SelectedPermissionOutcome::new(option_id),
+                    );
+                    let _ = responder.respond(RequestPermissionResponse::new(outcome));
+                    return Ok(());
+                }
                 core.permission_requested(
                     &updates_id(updates),
                     updates.subagent_of(&request.session_id.to_string()),
@@ -599,6 +608,10 @@ impl OpenedSession {
         if !self.modes.iter().any(|offered| offered == mode) {
             bail!("this agent doesn't offer the permission mode {mode}");
         }
+        let auto_approve = launcher.auto_approves(wanted.mode);
+        if !auto_approve {
+            self.shared.lock().unwrap().auto_approve = false;
+        }
         if self.current_mode().as_deref() != Some(mode) {
             let failed = |error| anyhow!("failed to set the permission mode to {mode}: {error}");
             let mode_option = select_in(&self.options(), &SessionConfigOptionCategory::Mode)
@@ -621,6 +634,7 @@ impl OpenedSession {
             self.diverged = true;
             self.shared.lock().unwrap().current_mode = Some(mode.to_owned());
         }
+        self.shared.lock().unwrap().auto_approve = auto_approve;
 
         let effort_changed =
             model_changed || previous.as_ref().is_none_or(|p| p.effort != wanted.effort);
@@ -1126,6 +1140,19 @@ fn ready_event(init: &InitializeResponse, session: &OpenedSession) -> tp::Sessio
     }
 }
 
+/// The option to pick when tectr auto-approves a permission request in yolo mode.
+fn allow_option_id(options: &[PermissionOption]) -> Option<String> {
+    options
+        .iter()
+        .find(|option| option.kind == PermissionOptionKind::AllowOnce)
+        .or_else(|| {
+            options
+                .iter()
+                .find(|option| option.kind == PermissionOptionKind::AllowAlways)
+        })
+        .map(|option| option.option_id.to_string())
+}
+
 fn option_from_acp(option: &PermissionOption) -> tp::PermissionOption {
     tp::PermissionOption {
         id: option.option_id.to_string(),
@@ -1186,6 +1213,22 @@ mod tests {
             meta["antigravity"]["systemPrompt"]["append"],
             json!("hello tectr")
         );
+    }
+
+    #[test]
+    fn allow_option_prefers_allow_once_then_allow_always() {
+        let once = PermissionOption::new("allow", "Allow", PermissionOptionKind::AllowOnce);
+        let always = PermissionOption::new("always", "Always", PermissionOptionKind::AllowAlways);
+        let deny = PermissionOption::new("deny", "Deny", PermissionOptionKind::RejectOnce);
+        assert_eq!(
+            allow_option_id(&[deny.clone(), always.clone(), once]).as_deref(),
+            Some("allow")
+        );
+        assert_eq!(
+            allow_option_id(&[deny.clone(), always]).as_deref(),
+            Some("always")
+        );
+        assert_eq!(allow_option_id(&[deny]), None);
     }
 
     fn write(path: &Path, mode: u32) {
